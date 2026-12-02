@@ -1,0 +1,275 @@
+
+==============================================================================
+D6 — Busca textual no PostgreSQL: o índice mora no próprio banco?
+==============================================================================
+
+--- 1. Corpus: materiais de aula, tsvector gerado (config 'portuguese') + GIN 
+[A]=> DROP TABLE IF EXISTS materiais
+DROP TABLE
+[A]=> CREATE TABLE materiais (
+          id     bigserial PRIMARY KEY,
+          titulo text NOT NULL,
+          corpo  text NOT NULL,
+          tsv    tsvector GENERATED ALWAYS AS (
+                   setweight(to_tsvector('portuguese', titulo), 'A') ||
+                   setweight(to_tsvector('portuguese', corpo),  'B')) STORED
+      ) WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> CREATE INDEX materiais_tsv ON materiais USING gin (tsv) WITH (fastupdate = on)
+CREATE INDEX
+[A]=> VACUUM (ANALYZE) materiais
+VACUUM
+[A]=> SELECT count(*) AS documentos FROM materiais
+ documentos
+------------
+ 5000      
+(1 linha)
+[A]=> SELECT titulo, tsv FROM materiais WHERE id = 1
+ titulo             | tsv                                                         
+--------------------+--------------------------------------------------------------
+ Aula 0: compressão | '0':2A 'aul':1A 'compressã':3A,7B 'consult':15B,17B 'exercí…
+(1 linha)
+  # O tsvector guarda lexemas normalizados (stemming português: 'consultas' → 'consult',
+  # 'exercícios' → 'exercíci'),
+  # posições e pesos (A = título, B = corpo). Stopwords ('e', 'sobre', 'no') somem.
+
+--- 2. Onde o índice mora: uma relação comum, com arquivo, páginas e WAL próprios 
+[A]=> SELECT c.relname, am.amname AS metodo_de_acesso, pg_relation_filepath(c.oid) AS arquivo,
+             pg_size_pretty(pg_relation_size(c.oid)) AS tamanho
+        FROM pg_class c JOIN pg_am am ON am.oid = c.relam
+       WHERE c.relname IN ('materiais_tsv', 'materiais_pkey')
+ relname        | metodo_de_acesso | arquivo          | tamanho
+----------------+------------------+------------------+---------
+ materiais_pkey | btree            | base/16384/25143 | 128 kB 
+ materiais_tsv  | gin              | base/16384/25145 | 1848 kB
+(2 linhas)
+[A]=> SELECT count(*) AS paginas_do_indice_no_buffer_pool
+        FROM pg_buffercache WHERE relfilenode = pg_relation_filenode('materiais_tsv')
+ paginas_do_indice_no_buffer_pool
+----------------------------------
+ 234                             
+(1 linha)
+[A]=> SELECT pending_head, pending_tail, n_pending_pages, n_pending_tuples, n_entry_pages,
+             n_data_pages, n_entries FROM gin_metapage_info(get_raw_page('materiais_tsv', 0))
+ pending_head | pending_tail | n_pending_pages | n_pending_tuples | n_entry_pages | n_data_pages | n_entries
+--------------+--------------+-----------------+------------------+---------------+--------------+-----------
+ 4294967295   | 4294967295   | 0               | 0                | 44            | 5            | 5039     
+(1 linha)
+  # Mesmo diretório base/ que a tabela, mesmo buffer pool, mesmo WAL: o GIN é um método de
+  # acesso (pg_am) como o B-tree. Não há processo externo (contraste: mongot/Lucene no MongoDB).
+  # n_entries = lexemas distintos; cada um aponta para uma posting list/tree de TIDs.
+
+--- 3. Grave e busque imediatamente — na MESMA transação ---------------------
+[A]=> BEGIN
+BEGIN
+[A]=> INSERT INTO materiais (titulo, corpo) VALUES
+        ('Wraparound do XID', 'Congelamento de tuplas pelo VACUUM evita o wraparound do contador de 32 bits')
+INSERT 0 1
+[A]=> SET LOCAL enable_seqscan = off
+SET
+[A]=> EXPLAIN (COSTS OFF) SELECT id, titulo FROM materiais WHERE tsv @@ websearch_to_tsquery('portuguese', 'wraparound congelamento')
+ QUERY PLAN                                                  
+--------------------------------------------------------------
+ Bitmap Heap Scan on materiais                               
+   Recheck Cond: (tsv @@ '''wraparound'' & ''congel'''::tsqu…
+   ->  Bitmap Index Scan on materiais_tsv                    
+         Index Cond: (tsv @@ '''wraparound'' & ''congel'''::…
+(4 linhas)
+[A]=> SELECT id, titulo FROM materiais WHERE tsv @@ websearch_to_tsquery('portuguese', 'wraparound congelamento')
+ id   | titulo           
+------+-------------------
+ 5001 | Wraparound do XID
+(1 linha)
+  # Visível para a própria transação, via índice (Bitmap Index Scan em materiais_tsv).
+
+--- 4. Outra sessão, ANTES do COMMIT de A ------------------------------------
+[B]=> SELECT id, titulo FROM materiais WHERE tsv @@ websearch_to_tsquery('portuguese', 'wraparound congelamento')
+ id | titulo
+----+--------
+(0 linhas)
+  # B não vê: a entrada já está no GIN, mas o heap diz que o xmin de A não comitou.
+[A]=> SELECT n_pending_tuples FROM gin_metapage_info(get_raw_page('materiais_tsv', 0))
+ n_pending_tuples
+------------------
+ 1               
+(1 linha)
+  # Com fastupdate, a inserção foi para a pending list do GIN (uma 'mini-LSM' dentro do índice):
+  # gravada já, em páginas do índice protegidas pelo WAL — não num processo à parte.
+
+--- 5. COMMIT de A → B busca imediatamente -----------------------------------
+[A]=> COMMIT
+COMMIT
+[B]=> SELECT id, titulo FROM materiais WHERE tsv @@ websearch_to_tsquery('portuguese', 'wraparound congelamento')
+ id   | titulo           
+------+-------------------
+ 5001 | Wraparound do XID
+(1 linha)
+  # Visível no exato instante do COMMIT: índice e dado ficam visíveis atomicamente.
+
+--- 6. ROLLBACK: o documento some do resultado da busca ----------------------
+[A]=> BEGIN
+BEGIN
+[A]=> INSERT INTO materiais (titulo, corpo) VALUES ('Rascunho descartado', 'wraparound congelamento rascunho')
+INSERT 0 1
+[A]=> SELECT id, titulo FROM materiais WHERE tsv @@ websearch_to_tsquery('portuguese', 'wraparound congelamento')
+ id   | titulo             
+------+---------------------
+ 5001 | Wraparound do XID  
+ 5002 | Rascunho descartado
+(2 linhas)
+[A]=> ROLLBACK
+ROLLBACK
+[A]=> SELECT id, titulo FROM materiais WHERE tsv @@ websearch_to_tsquery('portuguese', 'wraparound congelamento')
+ id   | titulo           
+------+-------------------
+ 5001 | Wraparound do XID
+(1 linha)
+[A]=> SELECT n_pending_tuples FROM gin_metapage_info(get_raw_page('materiais_tsv', 0))
+ n_pending_tuples
+------------------
+ 2               
+(1 linha)
+  # A entrada do rascunho continua fisicamente no índice (n_pending_tuples não diminuiu),
+  # mas aponta para uma tupla com xmin abortado: o heap filtra. Quem limpa é o VACUUM —
+  # o FTS herda o MVCC e o VACUUM do motor (seção 11, ideia 3).
+
+--- 7. 500 ciclos 'grava em A, COMMIT, busca em B na hora': quantas vezes B não achou? 
+ ciclos | misses (não achou logo após o COMMIT) | latência mediana da busca (ms) | p99 (ms)
+--------+---------------------------------------+--------------------------------+----------
+ 500    | 0                                     | 0.415                          | 0.789   
+(1 linha)
+  # Zero misses: consistência índice ↔ dado é transacional (mesmo COMMIT).
+  # Contraste com a aula: MongoDB (mongot via change streams) é eventual; Cassandra SAI é síncrono
+  # só localmente.
+
+--- 8. Custo da consistência: a pending list cresce e é incorporada em lote --
+[A]=> SELECT n_pending_pages, n_pending_tuples FROM gin_metapage_info(get_raw_page('materiais_tsv', 0))
+ n_pending_pages | n_pending_tuples
+-----------------+------------------
+ 7               | 502             
+(1 linha)
+[A]=> SELECT gin_clean_pending_list('materiais_tsv') AS paginas_incorporadas
+ paginas_incorporadas
+----------------------
+ 7                   
+(1 linha)
+[A]=> SELECT n_pending_pages, n_pending_tuples, n_entries FROM gin_metapage_info(get_raw_page('materiais_tsv', 0))
+ n_pending_pages | n_pending_tuples | n_entries
+-----------------+------------------+-----------
+ 0               | 0                | 5039     
+(1 linha)
+[A]=> SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname = 'materiais'
+ n_dead_tup
+------------
+ 1         
+(1 linha)
+[A]=> VACUUM materiais
+VACUUM
+  # A pending list é esvaziada por gin_clean_pending_list, VACUUM/autovacuum ou ao passar de
+  # gin_pending_list_limit (4 MB). Quem paga é quem estiver por perto (até um INSERT pode pagar a
+  # incorporação) — mesma 'faxina' do motor, no mesmo nó.
+
+--- 9. Ranking: ts_rank com pesos (não é BM25) -------------------------------
+[A]=> SELECT id, titulo, round(ts_rank(tsv, q)::numeric, 4) AS rank
+        FROM materiais, websearch_to_tsquery('portuguese', 'particionamento tabelas') q
+       WHERE tsv @@ q ORDER BY rank DESC, id LIMIT 5
+ id   | titulo                     | rank  
+------+----------------------------+--------
+ 2716 | Aula 2715: particionamento | 0.9130
+ 1303 | Aula 1302: particionamento | 0.8161
+ 1863 | Aula 1862: particionamento | 0.8161
+ 4295 | Aula 4294: particionamento | 0.8161
+ 523  | Aula 522: particionamento  | 0.7822
+(5 linhas)
+  # ts_rank usa frequência no documento e pesos, sem estatísticas globais (IDF): não é BM25.
+  # Para ranking estilo Lucene dentro do PostgreSQL há AMs de extensão (p.ex. pg_search/ParadeDB).
+
+==============================================================================
+D6b (anexo) — Busca vetorial com pgvector: o mesmo teste
+==============================================================================
+
+--- 10. HNSW dentro do banco: mesma transação, mesmo WAL, mesmo MVCC ---------
+[A]=> DROP TABLE IF EXISTS dias
+DROP TABLE
+[A]=> CREATE TABLE dias (dia date PRIMARY KEY, emb vector(3)) WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> INSERT INTO dias
+      SELECT d::date,
+             ARRAY[(20 + 6 * sin(i / 58.0)) / 40, (70 + 15 * cos(i / 58.0)) / 100, (i % 7) / 7.0]::vector
+        FROM generate_series('2025-01-01'::date, '2025-12-31', '1 day') WITH ORDINALITY AS t(d, i)
+INSERT 0 365
+[A]=> CREATE INDEX dias_hnsw ON dias USING hnsw (emb vector_l2_ops) WITH (m = 16, ef_construction = 64)
+CREATE INDEX
+[A]=> SELECT c.relname, am.amname, pg_relation_filepath(c.oid), pg_size_pretty(pg_relation_size(c.oid))
+        FROM pg_class c JOIN pg_am am ON am.oid = c.relam WHERE c.relname = 'dias_hnsw'
+ relname   | amname | pg_relation_filepath | pg_size_pretty
+-----------+--------+----------------------+----------------
+ dias_hnsw | hnsw   | base/16384/25155     | 128 kB        
+(1 linha)
+[A]=> BEGIN
+BEGIN
+[A]=> INSERT INTO dias VALUES ('2026-11-20', '[0.99,0.99,0.99]')
+INSERT 0 1
+[A]=> SET LOCAL enable_seqscan = off
+SET
+[A]=> EXPLAIN (COSTS OFF) SELECT dia, round((emb <-> '[0.99,0.99,0.99]')::numeric, 4) AS dist FROM dias ORDER BY emb <-> '[0.99,0.99,0.99]' LIMIT 3
+ QUERY PLAN                                            
+--------------------------------------------------------
+ Limit                                                 
+   ->  Index Scan using dias_hnsw on dias              
+         Order By: (emb <-> '[0.99,0.99,0.99]'::vector)
+(3 linhas)
+[A]=> SELECT dia, round((emb <-> '[0.99,0.99,0.99]')::numeric, 4) AS dist FROM dias ORDER BY emb <-> '[0.99,0.99,0.99]' LIMIT 3
+ dia        | dist  
+------------+--------
+ 2026-11-20 | 0.0000
+ 2025-03-03 | 0.4400
+ 2025-02-24 | 0.4407
+(3 linhas)
+[B]=> SET enable_seqscan = off
+SET
+[B]=> SELECT dia, round((emb <-> '[0.99,0.99,0.99]')::numeric, 4) AS dist FROM dias ORDER BY emb <-> '[0.99,0.99,0.99]' LIMIT 3
+ dia        | dist  
+------------+--------
+ 2025-03-03 | 0.4400
+ 2025-02-24 | 0.4407
+ 2025-03-10 | 0.4422
+(3 linhas)
+  # B, antes do COMMIT, não vê o vizinho exato (dist 0): o nó já está no grafo HNSW, o heap filtra.
+[A]=> COMMIT
+COMMIT
+[B]=> SELECT dia, round((emb <-> '[0.99,0.99,0.99]')::numeric, 4) AS dist FROM dias ORDER BY emb <-> '[0.99,0.99,0.99]' LIMIT 3
+ dia        | dist  
+------------+--------
+ 2026-11-20 | 0.0000
+ 2025-03-03 | 0.4400
+ 2025-02-24 | 0.4407
+(3 linhas)
+  # Após o COMMIT, B o encontra na hora: o índice vetorial também é transacional.
+[A]=> DELETE FROM dias WHERE dia = '2026-11-20'
+DELETE 1
+[B]=> SELECT dia, round((emb <-> '[0.99,0.99,0.99]')::numeric, 4) AS dist FROM dias ORDER BY emb <-> '[0.99,0.99,0.99]' LIMIT 3
+ dia        | dist  
+------------+--------
+ 2025-03-03 | 0.4400
+ 2025-02-24 | 0.4407
+ 2025-03-10 | 0.4422
+(3 linhas)
+[A]=> SELECT tuple_count, dead_tuple_count FROM pgstattuple('dias')
+ tuple_count | dead_tuple_count
+-------------+------------------
+ 365         | 1               
+(1 linha)
+  # O DELETE deixou o nó morto DENTRO do grafo até o VACUUM: a busca ANN visita o vizinho morto
+  # e o descarta depois (filtro por visibilidade após o ANN, como diz a seção 10). Com muitas
+  # mortas, o 'top-k' pode vir com menos de k resultados — por isso o pgvector 0.8 tem
+  # hnsw.iterative_scan. Mesmo motor, mesmas virtudes (atomicidade) e mesmos custos (VACUUM).
+[A]=> VACUUM dias
+VACUUM
+
+--- Resumo D6 ----------------------------------------------------------------
+  # Onde o índice mora: em páginas do próprio banco (GIN / HNSW são métodos de acesso em pg_am),
+  # no mesmo buffer pool, protegidas pelo mesmo WAL, replicadas como qualquer tabela.
+  # Atualizado junto com o dado? Sim, na mesma transação: visível exatamente no COMMIT,
+  # invisível após ROLLBACK, 0 misses em 500 ciclos de grava-e-busca.
+  # Custo: compete pelos mesmos recursos do nó e herda o VACUUM (entradas mortas ficam no índice).

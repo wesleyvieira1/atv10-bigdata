@@ -1,0 +1,155 @@
+
+==============================================================================
+D1 — Estrutura física: onde mora (A320, 10h, 27.9)?
+==============================================================================
+
+--- 1. Esquema: heap + B-tree (estacao, ts) ----------------------------------
+[A]=> DROP TABLE IF EXISTS inmet CASCADE
+DROP TABLE
+[A]=> CREATE TABLE inmet (
+          estacao text        NOT NULL,
+          ts      timestamptz NOT NULL,
+          temp    real,
+          umid    smallint,
+          obs     text
+      ) WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> CREATE INDEX inmet_estacao_ts ON inmet (estacao, ts)
+CREATE INDEX
+[A]=> INSERT INTO inmet (estacao, ts, temp, umid)
+      VALUES ('A320', '2026-11-20 10:00:00+00', 27.9, 78)
+INSERT 0 1
+[A]=> SELECT ctid, xmin, xmax, * FROM inmet
+ ctid  | xmin | xmax | estacao | ts                        | temp | umid | obs
+-------+------+------+---------+---------------------------+------+------+-----
+ (0,1) | 4386 | 0    | A320    | 2026-11-20 10:00:00+00:00 | 27.9 | 78   |    
+(1 linha)
+  # ctid = (página, line pointer). A linha está no line pointer 1 da página 0.
+
+--- 2. O arquivo físico da tabela e do índice --------------------------------
+[A]=> SELECT c.relname, pg_relation_filepath(c.oid) AS arquivo,
+             pg_relation_size(c.oid) AS bytes,
+             pg_relation_size(c.oid) / current_setting('block_size')::int AS paginas
+        FROM pg_class c WHERE c.relname IN ('inmet', 'inmet_estacao_ts')
+ relname          | arquivo          | bytes | paginas
+------------------+------------------+-------+---------
+ inmet            | base/16384/25093 | 8192  | 1      
+ inmet_estacao_ts | base/16384/25100 | 16384 | 2      
+(2 linhas)
+[A]=> CHECKPOINT
+CHECKPOINT
+[A]=> SELECT size, modification
+        FROM pg_stat_file(pg_relation_filepath('inmet'))
+ size | modification             
+------+---------------------------
+ 8192 | 2026-12-02 15:20:58+00:00
+(1 linha)
+  # Após o CHECKPOINT a página suja saiu de shared_buffers para o arquivo: 8192 B = 1 página.
+
+--- 3. Cabeçalho da página (PageHeaderData, 24 B) ----------------------------
+[A]=> SELECT lsn, flags, lower, upper, special, pagesize, version
+        FROM page_header(get_raw_page('inmet', 0))
+ lsn        | flags | lower | upper | special | pagesize | version
+------------+-------+-------+-------+---------+----------+---------
+ 0/199A35E0 | 0     | 28    | 8144  | 8192    | 8192     | 4      
+(1 linha)
+  # lower = fim do vetor de line pointers (24 B de cabeçalho + 4 B por lp)
+  # upper = início da área de tuplas, que cresce do FIM da página para trás
+  # upper - lower = espaço livre no meio (Figura 2, itens 1 e 2)
+
+--- 4. Line pointer + cabeçalho da tupla (HeapTupleHeaderData) ---------------
+[raio-X] heap_page_items(get_raw_page('inmet', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                          
+----+----------+--------+--------+------+------+--------+-------------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4386 | 0    | (0,1)  | HASNULL,HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID
+(1 linha)
+[A]=> SELECT lp, t_hoff, t_bits, t_infomask2 & 2047 AS natts, length(t_data) AS bytes_dados
+        FROM heap_page_items(get_raw_page('inmet', 0))
+ lp | t_hoff | t_bits   | natts | bytes_dados
+----+--------+----------+-------+-------------
+ 1  | 24     | 11110000 | 5     | 22         
+(1 linha)
+  # t_hoff = 24: cabeçalho de 23 B alinhado a 8 (xmin, xmax, cid, ctid, infomask...).
+  # t_bits presente porque a coluna obs é NULL: o bitmap de nulos economiza o espaço do valor.
+
+--- 5. Os bytes de cada coluna, decodificados à mão --------------------------
+ coluna           | bytes no heap      | interpretação                                                                 
+------------------+--------------------+--------------------------------------------------------------------------------
+ estacao (text)   | \x0b41333230       | varlena curta: cabeçalho 0x0b → 5 B no total → texto b'A320'                  
+ ts (timestamptz) | \x00e86a13b1030300 | int64 LE = 848484000000000 µs desde 2000-01-01 UTC → 2026-11-20 10:00:00+00:00
+ temp (real)      | \x3333df41         | float4 LE = 27.899999618530273                                                
+ umid (smallint)  | \x4e00             | int2 LE = 78                                                                  
+ obs (text)       | NULL               | bit 0 no t_bits; nenhum byte gravado                                          
+(5 linhas)
+t_data completo (22 B): \x0b4133323000000000e86a13b10303003333df414e00
+  # Entre 'A320' (5 B) e o timestamptz há 3 B de padding: int8 exige alinhamento de 8.
+  # Ordem das colunas importa para o espaço (conta M da seção 1.1).
+
+--- 6. Os mesmos bytes, lidos direto do arquivo no disco ---------------------
+[A]=> SELECT pg_read_binary_file(pg_relation_filepath('inmet'), 8144, 46)
+             = substr(get_raw_page('inmet', 0), 8144 + 1, 46) AS arquivo_igual_a_pagina,
+             encode(pg_read_binary_file(pg_relation_filepath('inmet'), 8144 + 24, 5), 'escape') AS bytes_24_a_28
+ arquivo_igual_a_pagina | bytes_24_a_28
+------------------------+---------------
+ True                   | A320        
+(1 linha)
+  # A tupla começa no byte 8144 do arquivo (perto do fim dos 8192 B): as tuplas crescem de trás para a frente.
+
+--- 7. O índice B-tree guarda (chave → TID), sem xmin/xmax -------------------
+[A]=> SELECT magic, version, root, level, fastroot FROM bt_metap('inmet_estacao_ts')
+ magic  | version | root | level | fastroot
+--------+---------+------+-------+----------
+ 340322 | 4       | 1    | 0     | 1       
+(1 linha)
+[A]=> SELECT itemoffset, ctid, itemlen, data FROM bt_page_items('inmet_estacao_ts', 1)
+ itemoffset | ctid  | itemlen | data                                           
+------------+-------+---------+-------------------------------------------------
+ 1          | (0,1) | 24      | 0b 41 33 32 30 00 00 00 00 e8 6a 13 b1 03 03 00
+(1 linha)
+  # A entrada do índice aponta para ctid (0,1). Não há informação de visibilidade:
+  # quem chega pelo índice precisa visitar o heap (ou a visibility map) para saber se a linha vale.
+
+--- 8. TOAST: valores grandes saem da página ---------------------------------
+[A]=> SELECT c.relname, t.relname AS tabela_toast
+        FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid WHERE c.relname = 'inmet'
+ relname | tabela_toast  
+---------+----------------
+ inmet   | pg_toast_25093
+(1 linha)
+[A]=> INSERT INTO inmet (estacao, ts, temp, umid, obs) VALUES
+        ('A320', '2026-11-20 11:00:00+00', 28.6, 74, repeat('chuva fraca; ', 400)),          -- compressível
+        ('A320', '2026-11-20 12:00:00+00', 29.3, 70,
+           (SELECT string_agg(md5(random()::text), '') FROM generate_series(1, 200)))         -- incompressível
+INSERT 0 2
+[A]=> SELECT ts, octet_length(obs) AS bytes_logicos, pg_column_size(obs) AS bytes_gravados,
+             pg_column_compression(obs) AS compressao,
+             pg_column_toast_chunk_id(obs) AS toast_chunk_id,
+             CASE WHEN pg_column_toast_chunk_id(obs) IS NOT NULL THEN 'fora da página (pg_toast)'
+                  ELSE 'dentro da página' END AS onde
+        FROM inmet WHERE obs IS NOT NULL ORDER BY ts
+ ts                        | bytes_logicos | bytes_gravados | compressao | toast_chunk_id | onde                     
+---------------------------+---------------+----------------+------------+----------------+---------------------------
+ 2026-11-20 11:00:00+00:00 | 5200          | 82             | pglz       |                | dentro da página         
+ 2026-11-20 12:00:00+00:00 | 6400          | 6400           |            | 25101          | fora da página (pg_toast)
+(2 linhas)
+[A]=> SELECT chunk_id, count(*) AS chunks, sum(length(chunk_data)) AS bytes FROM pg_toast.pg_toast_25093 GROUP BY chunk_id
+ chunk_id | chunks | bytes
+----------+--------+-------
+ 25101    | 4      | 6400 
+(1 linha)
+[raio-X] heap_page_items(get_raw_page('inmet', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                              
+----+----------+--------+--------+------+------+--------+-----------------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4386 | 0    | (0,1)  | HASNULL,HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID    
+ 2  | NORMAL   | 8008   | 130    | 4387 | 0    | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID            
+ 3  | NORMAL   | 7944   | 64     | 4387 | 0    | (0,3)  | HASVARWIDTH,HASEXTERNAL,XMIN_COMMITTED,XMAX_INVALID
+(3 linhas)
+  # Texto repetitivo (5200 B) foi comprimido inline (pglz) e cabe na página.
+  # Texto aleatório (6400 B) não comprime: vai para a tabela pg_toast em chunks de ~2 KB
+  # e a tupla no heap guarda só um ponteiro de 18 B (lp_len pequeno acima).
+
+--- Resumo D1 ----------------------------------------------------------------
+  # A leitura é uma tupla de ~46 B num arquivo de páginas de 8 KB sem ordem por chave (heap).
+  # Endereço físico = TID (página, lp). O índice B-tree é OUTRO arquivo, ordenado, com chave→TID.
+  # Overhead por linha: 4 B de line pointer + 24 B de cabeçalho para 19 B úteis (22 B com padding).
+  # Tupla de 46 B + lp de 4 B = 50 B no disco para 19 B lógicos: M ≈ 2,6× antes de qualquer índice.

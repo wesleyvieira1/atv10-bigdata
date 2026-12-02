@@ -1,0 +1,73 @@
+{
+  "index_location": {
+    "materiais_pkey": {
+      "am": "btree",
+      "file": "base/16384/25143"
+    },
+    "materiais_tsv": {
+      "am": "gin",
+      "file": "base/16384/25145"
+    }
+  },
+  "gin_pages_in_shared_buffers": 234,
+  "table_file": "base/16384/25133",
+  "same_txn_plan_uses_gin": true,
+  "same_txn_hits": [
+    "Wraparound do XID"
+  ],
+  "other_session_before_commit_hits": 0,
+  "other_session_after_commit_hits": [
+    "Wraparound do XID"
+  ],
+  "hits_inside_rollback_txn": 2,
+  "hits_after_rollback": [
+    "Wraparound do XID"
+  ],
+  "pending_after_insert": 1,
+  "pending_after_rollback": 2,
+  "cycles": 500,
+  "misses": 0,
+  "search_ms_median": 0.41517899990139995,
+  "search_ms_p99": 0.7889269998031523,
+  "pending_before_clean": {
+    "pages": 7,
+    "tuples": 502
+  },
+  "pages_merged": 7,
+  "pending_after_clean": {
+    "pages": 0,
+    "tuples": 0
+  },
+  "rank_top": [
+    0.913,
+    0.8161,
+    0.8161,
+    0.8161,
+    0.7822
+  ],
+  "vector": {
+    "index_am": "hnsw",
+    "plan_uses_hnsw": true,
+    "same_txn_top": [
+      "2026-11-20",
+      "2025-03-03",
+      "2025-02-24"
+    ],
+    "other_before_commit_top": [
+      "2025-03-03",
+      "2025-02-24",
+      "2025-03-10"
+    ],
+    "other_after_commit_top": [
+      "2026-11-20",
+      "2025-03-03",
+      "2025-02-24"
+    ],
+    "after_delete_top": [
+      "2025-03-03",
+      "2025-02-24",
+      "2025-03-10"
+    ],
+    "dead_tuples_after_delete": 1
+  }
+}

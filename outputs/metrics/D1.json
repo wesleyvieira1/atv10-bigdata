@@ -1,0 +1,38 @@
+{
+  "estacao": "A320",
+  "ts_us_since_2000": 848484000000000,
+  "temp": 27.899999618530273,
+  "umid": 78,
+  "obs_is_null": true,
+  "lp_off": 8144,
+  "lp_len": 46,
+  "file_equals_page": true,
+  "file_bytes_text": "\u000bA320",
+  "index_ctids": [
+    "(0,1)"
+  ],
+  "heap_file": "base/16384/25093",
+  "index_file": "base/16384/25100",
+  "toast_rows": [
+    {
+      "logical": 5200,
+      "stored": 82,
+      "compression": "pglz",
+      "external": false
+    },
+    {
+      "logical": 6400,
+      "stored": 6400,
+      "compression": null,
+      "external": true
+    }
+  ],
+  "toast_chunks": [
+    {
+      "chunks": 4,
+      "bytes": 6400
+    }
+  ],
+  "external_tuple_has_flag": true,
+  "external_tuple_lp_len": 64
+}

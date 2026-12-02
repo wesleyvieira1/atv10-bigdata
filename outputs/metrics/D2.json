@@ -1,0 +1,35 @@
+{
+  "wal_bytes_insert_after_checkpoint": 496,
+  "wal_bytes_insert_steady": 192,
+  "records_after_checkpoint": [
+    "Sequence/LOG",
+    "Heap/INSERT",
+    "Btree/INSERT_LEAF",
+    "Transaction/COMMIT"
+  ],
+  "fpi_after_checkpoint": {
+    "Heap/INSERT": 160,
+    "Btree/INSERT_LEAF": 80
+  },
+  "records_steady": [
+    "Heap/INSERT",
+    "Btree/INSERT_LEAF",
+    "Transaction/COMMIT"
+  ],
+  "fpi_steady_total": 0,
+  "wal_segments_before": 2,
+  "wal_segments_after": 3,
+  "wal_bytes_bulk": 33162000,
+  "dirty_pages_before_crash": 1667,
+  "committed_before": 200003,
+  "sumtemp_before": "5500950.0",
+  "inflight_xid": 799,
+  "inflight_status_before": "in progress",
+  "visible_rows_during_inflight": 200003,
+  "committed_after": 200003,
+  "sumtemp_after": "5500950.0",
+  "inflight_visible_after": 0,
+  "inflight_status_after": "aborted",
+  "inflight_physical_tuples_after": 4990,
+  "in_recovery_after": false
+}

@@ -1,0 +1,214 @@
+
+==============================================================================
+D2 — Escrita e durabilidade: qual log protege a escrita?
+==============================================================================
+
+--- 1. Configuração relevante ------------------------------------------------
+[A]=> SELECT name, setting FROM pg_settings
+       WHERE name IN ('wal_level','fsync','synchronous_commit','full_page_writes',
+                      'wal_segment_size','checkpoint_timeout','data_checksums')
+       ORDER BY name
+ name               | setting 
+--------------------+----------
+ checkpoint_timeout | 3600    
+ data_checksums     | on      
+ fsync              | on      
+ full_page_writes   | on      
+ synchronous_commit | on      
+ wal_level          | replica 
+ wal_segment_size   | 16777216
+(7 linhas)
+[A]=> DROP TABLE IF EXISTS d2_wal
+  [A] NOTICE:  table "d2_wal" does not exist, skipping
+DROP TABLE
+[A]=> CREATE TABLE d2_wal (id bigserial PRIMARY KEY, estacao text, ts timestamptz,
+                            temp real, lote text) WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> INSERT INTO d2_wal (estacao, ts, temp, lote) VALUES ('A320', '2026-11-20 09:00+00', 27.1, 'semente')
+INSERT 0 1
+
+--- 2. Um INSERT logo após um CHECKPOINT: o WAL leva a página inteira (FPI) --
+[A]=> CHECKPOINT
+CHECKPOINT
+[A]=> INSERT INTO d2_wal (estacao, ts, temp, lote) VALUES ('A320', '2026-11-20 10:00+00', 27.9, 'base')
+INSERT 0 1
+LSN antes = 0/1D52CE8   LSN depois = 0/1D52ED8
+[A]=> SELECT start_lsn, resource_manager AS rmgr, record_type, record_length AS len,
+             fpi_length AS fpi, left(block_ref, 70) AS block_ref
+        FROM pg_get_wal_records_info('0/1D52CE8', '0/1D52ED8')
+ start_lsn | rmgr        | record_type | len | fpi | block_ref                                                   
+-----------+-------------+-------------+-----+-----+--------------------------------------------------------------
+ 0/1D52CE8 | Sequence    | LOG         | 99  | 0   | blkref #0: rel 1663/16384/16807 fork main blk 0             
+ 0/1D52D50 | Heap        | INSERT      | 214 | 160 | blkref #0: rel 1663/16384/16808 fork main blk 0 (FPW); hole…
+ 0/1D52E28 | Btree       | INSERT_LEAF | 133 | 80  | blkref #0: rel 1663/16384/16815 fork main blk 1 (FPW); hole…
+ 0/1D52EB0 | Transaction | COMMIT      | 34  | 0   |                                                             
+(4 linhas)
+[A]=> SELECT pg_wal_lsn_diff('0/1D52ED8', '0/1D52CE8') AS bytes_de_wal_para_1_linha
+ bytes_de_wal_para_1_linha
+---------------------------
+ 496                      
+(1 linha)
+  # Heap/INSERT (a tupla), Btree/INSERT_LEAF (a chave primária) e Transaction/COMMIT.
+  # Como foi a 1ª mudança dessas páginas após o checkpoint, os registros de Heap e Btree levam
+  # a página inteira (coluna fpi > 0, '(FPW)' no block_ref) — full_page_writes protege contra
+  # 'torn page' (o disco gravar só metade dos 8 KB numa queda de energia).
+
+--- 3. O MESMO INSERT de novo, sem checkpoint no meio: só o delta vai ao WAL -
+[A]=> INSERT INTO d2_wal (estacao, ts, temp, lote) VALUES ('A320', '2026-11-20 11:00+00', 28.6, 'base')
+INSERT 0 1
+[A]=> SELECT start_lsn, resource_manager AS rmgr, record_type, record_length AS len,
+             fpi_length AS fpi FROM pg_get_wal_records_info('0/1D54EF8', '0/1D54FB8')
+ start_lsn | rmgr        | record_type | len | fpi
+-----------+-------------+-------------+-----+-----
+ 0/1D54EF8 | Heap        | INSERT      | 88  | 0  
+ 0/1D54F50 | Btree       | INSERT_LEAF | 64  | 0  
+ 0/1D54F90 | Transaction | COMMIT      | 34  | 0  
+(3 linhas)
+[A]=> SELECT pg_wal_lsn_diff('0/1D54FB8', '0/1D54EF8') AS bytes_de_wal_para_1_linha
+ bytes_de_wal_para_1_linha
+---------------------------
+ 192                      
+(1 linha)
+
+--- 4. O log crescendo: 200 mil leituras comitadas em 20 transações ----------
+[A]=> SELECT count(*) AS segmentos, pg_size_pretty(sum(size)) AS tamanho,
+             max(name) AS ultimo_segmento FROM pg_ls_waldir()
+ segmentos | tamanho | ultimo_segmento         
+-----------+---------+--------------------------
+ 2         | 32 MB   | 000000010000000000000002
+(1 linha)
+[A]=> SELECT pg_stat_reset_shared('wal')
+ pg_stat_reset_shared
+----------------------
+                     
+(1 linha)
+[A]=> INSERT INTO d2_wal (estacao, ts, temp, lote)
+      SELECT 'A' || (300 + g % 100), '2026-01-01'::timestamptz + g * interval '1 min', 20 + random()*15, 'lote-00'
+        FROM generate_series(1, 10000) g
+INSERT 0 10000
+   ... (mais 19 lotes iguais)
+WAL gerado: 31.63 MB  (LSN 0/1D54FB8 → 0/3CF52C8)
+[A]=> SELECT wal_records, wal_fpi, pg_size_pretty(wal_bytes) AS wal_bytes FROM pg_stat_wal
+ wal_records | wal_fpi | wal_bytes
+-------------+---------+-----------
+ 406912      | 70      | 31 MB    
+(1 linha)
+[A]=> SELECT count(*) AS segmentos, pg_size_pretty(sum(size)) AS tamanho,
+             max(name) AS ultimo_segmento FROM pg_ls_waldir()
+ segmentos | tamanho | ultimo_segmento         
+-----------+---------+--------------------------
+ 3         | 48 MB   | 000000010000000000000003
+(1 linha)
+[A]=> SELECT pg_size_pretty(pg_relation_size('d2_wal')) AS heap,
+             pg_size_pretty(pg_indexes_size('d2_wal')) AS indices
+ heap  | indices
+-------+---------
+ 13 MB | 4408 kB
+(1 linha)
+  # Os dados ainda estão (em boa parte) só em shared_buffers: as páginas sujas só vão para
+  # os arquivos da tabela no próximo checkpoint (checkpoint_timeout = 1h neste laboratório).
+  # O que já está garantido em disco é o WAL: cada COMMIT fez fsync do log.
+[A]=> SELECT count(*) FILTER (WHERE isdirty) AS paginas_sujas_d2_wal, count(*) AS paginas_em_cache
+        FROM pg_buffercache WHERE relfilenode = pg_relation_filenode('d2_wal')
+ paginas_sujas_d2_wal | paginas_em_cache
+----------------------+------------------
+ 1667                 | 1670            
+(1 linha)
+
+Estado comitado antes do crash: 200003 linhas, soma(temp) = 5500950.0
+
+--- pg_waldump: os registros do INSERT único, direto dos segmentos em pg_wal ----
+[host]$ pg_waldump -p $PGDATA/pg_wal -s 0/1D52CE8 -e 0/1D52ED8
+rmgr: Sequence    len (rec/tot):     99/    99, tx:        776, lsn: 0/01D52CE8, prev 0/01D52C70, desc: LOG rel 1663/16384/16807, blkref #0: rel 1663/16384/16807 blk 0
+rmgr: Heap        len (rec/tot):     54/   214, tx:        776, lsn: 0/01D52D50, prev 0/01D52CE8, desc: INSERT off: 2, flags: 0x00, blkref #0: rel 1663/16384/16808 blk 0 FPW
+rmgr: Btree       len (rec/tot):     53/   133, tx:        776, lsn: 0/01D52E28, prev 0/01D52D50, desc: INSERT_LEAF off: 2, blkref #0: rel 1663/16384/16815 blk 1 FPW
+rmgr: Transaction len (rec/tot):     34/    34, tx:        776, lsn: 0/01D52EB0, prev 0/01D52E28, desc: COMMIT 2026-12-02 15:20:23.290310 UTC
+
+--- Transação em voo: BEGIN; INSERT 5000 linhas; (sem COMMIT) -----------------
+
+--- 5. Existe uma transação em voo (não comitada) segurando 5000 linhas ------
+[A]=> SELECT pid, backend_xid AS xid, state, wait_event, now() - xact_start AS aberta_ha
+        FROM pg_stat_activity WHERE query LIKE 'BEGIN; INSERT INTO d2_wal%'
+ pid | xid | state  | wait_event | aberta_ha     
+-----+-----+--------+------------+----------------
+ 149 | 799 | active | PgSleep    | 0:00:01.630102
+(1 linha)
+[A]=> SELECT pg_xact_status('799'::xid8) AS status_antes_do_crash
+ status_antes_do_crash
+-----------------------
+ in progress          
+(1 linha)
+[A]=> SELECT count(*) AS linhas_visiveis FROM d2_wal
+ linhas_visiveis
+-----------------
+ 200003         
+(1 linha)
+  # As 5000 linhas existem fisicamente no heap, mas ninguém as vê: xmin não comitou.
+
+--- kill -9 no postmaster (PID 1 do contêiner) ---------------------------------
+[host]$ docker kill --signal=SIGKILL pg-engine-lab-pg
+estado do contêiner: exited  exit code: 137
+
+--- Religando: o startup process faz crash recovery a partir do último checkpoint
+2026-12-02 15:20:29.931 UTC [32] LOG:  database system was interrupted; last known up at 2026-12-02 15:20:23 UTC
+2026-12-02 15:20:30.179 UTC [32] LOG:  database system was not properly shut down; automatic recovery in progress
+2026-12-02 15:20:30.187 UTC [32] LOG:  redo starts at 0/1D52C18
+2026-12-02 15:20:30.310 UTC [32] LOG:  redo done at 0/3DCFFB8 system usage: CPU: user: 0.08 s, system: 0.03 s, elapsed: 0.12 s
+2026-12-02 15:20:30.532 UTC [30] LOG:  checkpoint complete: wrote 2287 buffers (14.0%), wrote 3 SLRU buffers; 0 WAL file(s) added, 0 removed, 2 recycled; write=0.029 s, sync=0.128 s, total=0.195 s; sync files=16, longest=0.081 s, average=0.008 s; distance=33269 kB, estimate=33269 kB; lsn=0/3DD0048, redo lsn=0/3DD0048
+2026-12-02 15:20:30.541 UTC [1] LOG:  database system is ready to accept connections
+
+==============================================================================
+D2 (cont.) — Depois do kill -9 e do crash recovery
+==============================================================================
+
+--- 6. Tudo o que foi comitado sobreviveu? -----------------------------------
+[A]=> SELECT pg_postmaster_start_time() AS postmaster_religado_em, pg_is_in_recovery()
+ postmaster_religado_em           | pg_is_in_recovery
+----------------------------------+-------------------
+ 2026-12-02 15:20:29.922578+00:00 | False            
+(1 linha)
+[A]=> SELECT count(*) AS linhas, round(sum(temp)::numeric, 1) AS soma_temp,
+             count(*) FILTER (WHERE lote = 'EM-VOO') AS linhas_da_txn_em_voo
+        FROM d2_wal
+ linhas | soma_temp | linhas_da_txn_em_voo
+--------+-----------+----------------------
+ 200003 | 5500950.0 | 0                   
+(1 linha)
+ verificação                   | antes do crash | depois do recovery | ok?
+-------------------------------+----------------+--------------------+-----
+ linhas comitadas              | 200003         | 200003             | sim
+ soma(temp)                    | 5500950.0      | 5500950.0          | sim
+ linhas da txn em voo visíveis | 0              | 0                  | sim
+(3 linhas)
+
+--- 7. E a transação em voo? Os bytes estão no heap; o pg_xact diz 'aborted' -
+[A]=> SELECT 799 AS xid, pg_xact_status('799'::xid8) AS status_depois_do_recovery
+ xid | status_depois_do_recovery
+-----+---------------------------
+ 799 | aborted                  
+(1 linha)
+[A]=> SELECT count(*) AS tuplas_fisicas_da_txn_em_voo_no_heap
+        FROM generate_series(0, pg_relation_size('d2_wal') / 8192 - 1) AS p,
+             LATERAL heap_page_items(get_raw_page('d2_wal', p::int)) h
+       WHERE h.t_xmin = 799
+ tuplas_fisicas_da_txn_em_voo_no_heap
+--------------------------------------
+ 4990                                
+(1 linha)
+  # Só 4990 das 5000 tuplas voltaram: o final da transação ainda estava nos WAL buffers.
+  # Sem COMMIT, nada obriga o flush daquele trecho do log — e não importa, pois ela não comitou.
+  # O WAL dessas tuplas foi gravado e reaplicado pelo redo. Não há undo: como não existe
+  # registro de COMMIT para esse XID, o recovery o marca como abortado no pg_xact e as tuplas
+  # viram lixo para o VACUUM. Rollback no PostgreSQL = um bit de status, não desfazer páginas.
+
+--- 8. O que o recovery fez (pg_control) -------------------------------------
+[A]=> SELECT checkpoint_lsn, redo_lsn, timeline_id, checkpoint_time
+        FROM pg_control_checkpoint()
+ checkpoint_lsn | redo_lsn  | timeline_id | checkpoint_time          
+----------------+-----------+-------------+---------------------------
+ 0/3DD0048      | 0/3DD0048 | 1           | 2026-12-02 15:20:30+00:00
+(1 linha)
+  # Ponto de partida do redo = redo_lsn do último checkpoint. O log do servidor (acima) mostra
+  # 'redo starts at' e 'redo done at': tudo entre os dois foi reaplicado a partir do WAL.
+  # Observação: kill -9 não perde o cache do SO; para simular queda de energia seria preciso
+  # derrubar a VM. É por isso que fsync=on importa mesmo quando kill -9 'parece' inofensivo.

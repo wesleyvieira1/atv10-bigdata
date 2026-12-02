@@ -1,0 +1,292 @@
+
+==============================================================================
+D4 — Limpeza: quem remove as versões velhas, e quando?
+==============================================================================
+
+--- 1. Tabela com 100 mil leituras, autovacuum desligado nela ----------------
+[A]=> DROP TABLE IF EXISTS d4
+  [A] NOTICE:  table "d4" does not exist, skipping
+DROP TABLE
+[A]=> CREATE TABLE d4 (id int PRIMARY KEY, estacao text, ts timestamptz, temp real, obs text)
+        WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> INSERT INTO d4
+      SELECT g, 'A' || (300 + g % 100), '2026-01-01'::timestamptz + g * interval '1 h',
+             20 + (g % 150) / 10.0, repeat('x', 40)
+        FROM generate_series(1, 100000) g
+INSERT 0 100000
+[A]=> VACUUM (ANALYZE) d4
+VACUUM
+ momento                   | table_len (B) | vivas  | mortas | % morto | % livre | n_dead_tup | folhas pk | densid. pk
+---------------------------+---------------+--------+--------+---------+---------+------------+-----------+------------
+ 0. carga inicial + VACUUM | 10117120      | 100000 | 0      | 0.0     | 0.9     | 0          | 274       | 89.8      
+(1 linha)
+
+--- 2. Duas rodadas de UPDATE em todas as linhas (correção de +0.1 °C) -------
+[A]=> UPDATE d4 SET temp = temp + 0.1
+UPDATE 100000
+[A]=> UPDATE d4 SET temp = temp + 0.1
+UPDATE 100000
+ momento                       | table_len (B) | vivas  | mortas | % morto | % livre | n_dead_tup | folhas pk | densid. pk
+-------------------------------+---------------+--------+--------+---------+---------+------------+-----------+------------
+ 0. carga inicial + VACUUM     | 10117120      | 100000 | 0      | 0.0     | 0.9     | 0          | 274       | 89.8      
+ 1. após 2×UPDATE (sem vacuum) | 30343168      | 100000 | 100000 | 30.7    | 32.5    | 200000     | 567       | 90.2      
+(2 linhas)
+  # Cada UPDATE gravou uma versão nova de CADA linha (fillfactor 100: sem espaço na página →
+  # nada de HOT; a versão nova vai para outra página e o índice ganha entrada nova).
+  # O arquivo triplicou (conta M da seção 1.1). Repare: pgstattuple acha 100 mil mortas, não 200 mil.
+  # O 2º UPDATE, ao visitar páginas cheias, fez *page pruning* e já removeu as mortas da 1ª
+  # rodada (virou '% livre'). n_dead_tup (200 mil) é só um contador estatístico: não enxerga
+  # o pruning. Para medir bloat de verdade, use pgstattuple, não pg_stat_user_tables.
+
+--- 3. Uma transação longa segura o horizonte do VACUUM ----------------------
+[longa]=> BEGIN ISOLATION LEVEL REPEATABLE READ
+BEGIN
+[longa]=> SELECT count(*) FROM d4
+ count 
+--------
+ 100000
+(1 linha)
+[A]=> UPDATE d4 SET temp = temp + 0.1 WHERE id <= 50000
+UPDATE 50000
+[A]=> SELECT application_name, state, backend_xmin, age(backend_xmin) AS idade_do_snapshot,
+             now() - xact_start AS aberta_ha
+        FROM pg_stat_activity WHERE backend_xmin IS NOT NULL AND pid <> pg_backend_pid()
+ application_name | state               | backend_xmin | idade_do_snapshot | aberta_ha     
+------------------+---------------------+--------------+-------------------+----------------
+ lab-longa        | idle in transaction | 836          | 1                 | 0:00:00.299782
+(1 linha)
+[A]=> VACUUM (VERBOSE) d4
+  [A] INFO:  vacuuming "lab.public.d4"
+  [A] INFO:  finished vacuuming "lab.public.d4": index scans: 1
+  [A] pages: 0 removed, 4321 remain, 4321 scanned (100.00% of total), 0 eagerly scanned
+  [A] tuples: 35 removed, 150000 remain, 50000 are dead but not yet removable
+  [A] removable cutoff: 836, which was 1 XIDs old when operation ended
+  [A] new relfrozenxid: 835, which is 3 XIDs ahead of previous value
+  [A] frozen: 0 pages from table (0.00% of total) had 0 tuples frozen
+  [A] visibility map: 3085 pages set all-visible, 2468 pages set all-frozen (0 were all-visible)
+  [A] index scan needed: 2470 pages from table (57.16% of total) had 199965 dead item identifiers removed
+  [A] index "d4_pkey": pages: 581 in total, 0 newly deleted, 0 currently deleted, 0 reusable
+  [A] I/O timings: read: 0.000 ms, write: 0.000 ms
+  [A] avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+  [A] buffer usage: 11719 hits, 0 reads, 0 dirtied
+  [A] WAL usage: 6078 records, 0 full page images, 1047530 bytes, 0 buffers full
+  [A] system usage: CPU: user: 0.02 s, system: 0.00 s, elapsed: 0.02 s
+  [A] INFO:  vacuuming "lab.pg_toast.pg_toast_25015"
+  [A] INFO:  finished vacuuming "lab.pg_toast.pg_toast_25015": index scans: 0
+  [A] pages: 0 removed, 0 remain, 0 scanned (100.00% of total), 0 eagerly scanned
+  [A] tuples: 0 removed, 0 remain, 0 are dead but not yet removable
+  [A] removable cutoff: 836, which was 1 XIDs old when operation ended
+  [A] new relfrozenxid: 836, which is 3 XIDs ahead of previous value
+  [A] frozen: 0 pages from table (100.00% of total) had 0 tuples frozen
+  [A] visibility map: 0 pages set all-visible, 0 pages set all-frozen (0 were all-visible)
+  [A] index scan not needed: 0 pages from table (100.00% of total) had 0 dead item identifiers removed
+  [A] I/O timings: read: 0.000 ms, write: 0.000 ms
+  [A] avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+  [A] buffer usage: 12 hits, 0 reads, 0 dirtied
+  [A] WAL usage: 1 records, 0 full page images, 258 bytes, 0 buffers full
+  [A] system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+VACUUM
+ momento                       | table_len (B) | vivas  | mortas | % morto | % livre | n_dead_tup | folhas pk | densid. pk
+-------------------------------+---------------+--------+--------+---------+---------+------------+-----------+------------
+ 0. carga inicial + VACUUM     | 10117120      | 100000 | 0      | 0.0     | 0.9     | 0          | 274       | 89.8      
+ 1. após 2×UPDATE (sem vacuum) | 30343168      | 100000 | 100000 | 30.7    | 32.5    | 200000     | 567       | 90.2      
+ 2. VACUUM c/ txn longa aberta | 35397632      | 100000 | 50000  | 13.1    | 57.3    | 100000     | 577       | 61.9      
+(3 linhas)
+  # Leia o INFO acima: 'removable cutoff' é o backend_xmin da sessão 'longa' e as 50 mil
+  # versões criadas depois dela aparecem como 'dead but not yet removable'. Só o que era
+  # mais velho que o snapshot dela pôde ser limpo. É exatamente o mecanismo de bloat/wraparound
+  # das seções 2.3–2.4: uma sessão 'idle in transaction' trava a limpeza do banco inteiro.
+
+--- 4. A transação longa termina → o VACUUM consegue limpar ------------------
+[longa]=> COMMIT
+COMMIT
+[A]=> VACUUM (VERBOSE) d4
+  [A] INFO:  vacuuming "lab.public.d4"
+  [A] INFO:  finished vacuuming "lab.public.d4": index scans: 1
+  [A] pages: 0 removed, 4321 remain, 1236 scanned (28.60% of total), 0 eagerly scanned
+  [A] tuples: 50000 removed, 121419 remain, 0 are dead but not yet removable
+  [A] removable cutoff: 837, which was 0 XIDs old when operation ended
+  [A] frozen: 0 pages from table (0.00% of total) had 0 tuples frozen
+  [A] visibility map: 1236 pages set all-visible, 615 pages set all-frozen (0 were all-visible)
+  [A] index scan needed: 618 pages from table (14.30% of total) had 49980 dead item identifiers removed
+  [A] index "d4_pkey": pages: 581 in total, 0 newly deleted, 0 currently deleted, 0 reusable
+  [A] I/O timings: read: 0.000 ms, write: 0.000 ms
+  [A] avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+  [A] buffer usage: 3699 hits, 0 reads, 0 dirtied
+  [A] WAL usage: 2768 records, 0 full page images, 551237 bytes, 0 buffers full
+  [A] system usage: CPU: user: 0.01 s, system: 0.00 s, elapsed: 0.01 s
+  [A] INFO:  vacuuming "lab.pg_toast.pg_toast_25015"
+  [A] INFO:  finished vacuuming "lab.pg_toast.pg_toast_25015": index scans: 0
+  [A] pages: 0 removed, 0 remain, 0 scanned (100.00% of total), 0 eagerly scanned
+  [A] tuples: 0 removed, 0 remain, 0 are dead but not yet removable
+  [A] removable cutoff: 837, which was 0 XIDs old when operation ended
+  [A] new relfrozenxid: 837, which is 1 XIDs ahead of previous value
+  [A] frozen: 0 pages from table (100.00% of total) had 0 tuples frozen
+  [A] visibility map: 0 pages set all-visible, 0 pages set all-frozen (0 were all-visible)
+  [A] index scan not needed: 0 pages from table (100.00% of total) had 0 dead item identifiers removed
+  [A] I/O timings: read: 0.000 ms, write: 0.000 ms
+  [A] avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+  [A] buffer usage: 12 hits, 0 reads, 0 dirtied
+  [A] WAL usage: 1 records, 0 full page images, 258 bytes, 0 buffers full
+  [A] system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+VACUUM
+ momento                       | table_len (B) | vivas  | mortas | % morto | % livre | n_dead_tup | folhas pk | densid. pk
+-------------------------------+---------------+--------+--------+---------+---------+------------+-----------+------------
+ 0. carga inicial + VACUUM     | 10117120      | 100000 | 0      | 0.0     | 0.9     | 0          | 274       | 89.8      
+ 1. após 2×UPDATE (sem vacuum) | 30343168      | 100000 | 100000 | 30.7    | 32.5    | 200000     | 567       | 90.2      
+ 2. VACUUM c/ txn longa aberta | 35397632      | 100000 | 50000  | 13.1    | 57.3    | 100000     | 577       | 61.9      
+ 3. VACUUM após fechar a txn   | 35397632      | 100000 | 0      | 0.0     | 71.4    | 0          | 577       | 42.8      
+(4 linhas)
+  # dead_tuple_count → 0, mas table_len NÃO diminuiu: o espaço virou '% livre' dentro das
+  # páginas e foi registrado no Free Space Map para reuso. VACUUM comum não devolve espaço ao SO
+  # (exceto páginas vazias no fim do arquivo). O índice também não encolhe: a densidade das folhas
+  # da pk caiu (entradas removidas deixam buracos que serão reusados por chaves da mesma faixa).
+
+--- 5. Prova do reuso: mais uma rodada de UPDATE não faz o arquivo crescer ---
+[A]=> UPDATE d4 SET temp = temp + 0.1
+UPDATE 100000
+ momento                       | table_len (B) | vivas  | mortas | % morto | % livre | n_dead_tup | folhas pk | densid. pk
+-------------------------------+---------------+--------+--------+---------+---------+------------+-----------+------------
+ 0. carga inicial + VACUUM     | 10117120      | 100000 | 0      | 0.0     | 0.9     | 0          | 274       | 89.8      
+ 1. após 2×UPDATE (sem vacuum) | 30343168      | 100000 | 100000 | 30.7    | 32.5    | 200000     | 567       | 90.2      
+ 2. VACUUM c/ txn longa aberta | 35397632      | 100000 | 50000  | 13.1    | 57.3    | 100000     | 577       | 61.9      
+ 3. VACUUM após fechar a txn   | 35397632      | 100000 | 0      | 0.0     | 71.4    | 0          | 577       | 42.8      
+ 4. novo UPDATE reusa o espaço | 35397632      | 100000 | 100000 | 26.3    | 43.2    | 100000     | 577       | 81.1      
+(5 linhas)
+
+--- 6. VACUUM FULL reescreve a tabela (lock ACCESS EXCLUSIVE) e o arquivo encolhe 
+[A]=> VACUUM (FULL, VERBOSE) d4
+  [A] INFO:  vacuuming "public.d4"
+  [A] INFO:  "public.d4": found 100000 removable, 100000 nonremovable row versions in 4321 pages
+  [A] 0 dead row versions cannot be removed yet.
+  [A] CPU: user: 0.01 s, system: 0.02 s, elapsed: 0.10 s.
+VACUUM
+ momento                       | table_len (B) | vivas  | mortas | % morto | % livre | n_dead_tup | folhas pk | densid. pk
+-------------------------------+---------------+--------+--------+---------+---------+------------+-----------+------------
+ 0. carga inicial + VACUUM     | 10117120      | 100000 | 0      | 0.0     | 0.9     | 0          | 274       | 89.8      
+ 1. após 2×UPDATE (sem vacuum) | 30343168      | 100000 | 100000 | 30.7    | 32.5    | 200000     | 567       | 90.2      
+ 2. VACUUM c/ txn longa aberta | 35397632      | 100000 | 50000  | 13.1    | 57.3    | 100000     | 577       | 61.9      
+ 3. VACUUM após fechar a txn   | 35397632      | 100000 | 0      | 0.0     | 71.4    | 0          | 577       | 42.8      
+ 4. novo UPDATE reusa o espaço | 35397632      | 100000 | 100000 | 26.3    | 43.2    | 100000     | 577       | 81.1      
+ 5. VACUUM FULL                | 10117120      | 100000 | 0      | 0.0     | 0.9     | 100000     | 274       | 89.8      
+(6 linhas)
+arquivo antes: base/16384/25015   depois: base/16384/25023  (relfilenode novo: a tabela foi copiada)
+  # O arquivo voltou ao tamanho da carga inicial e o índice voltou a 274 folhas. n_dead_tup
+  # continua 100000: VACUUM FULL não atualiza esse contador — mais um motivo para medir com pgstattuple.
+  # VACUUM FULL bloqueia leituras e escritas durante a cópia. Em produção usa-se pg_repack
+  # (extensão) — e o PostgreSQL 19 traz o comando REPACK nativo citado na seção 2.4.
+
+--- 7. Pruning numa cadeia HOT: line pointers viram REDIRECT e UNUSED --------
+[A]=> DROP TABLE IF EXISTS d4_hot
+  [A] NOTICE:  table "d4_hot" does not exist, skipping
+DROP TABLE
+[A]=> CREATE TABLE d4_hot (estacao text, ts timestamptz, temp real) WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> CREATE INDEX ON d4_hot (estacao, ts)
+CREATE INDEX
+[A]=> INSERT INTO d4_hot VALUES ('A320', '2026-11-20 10:00+00', 27.9)
+INSERT 0 1
+(três HOT updates: 27.9 → 28.4 → 28.9 → 29.4)
+[raio-X] heap_page_items(get_raw_page('d4_hot', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                                  
+----+----------+--------+--------+------+------+--------+-------------------------------------------------------------------------
+ 1  | NORMAL   | 8144   | 44     | 841  | 842  | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,HOT_UPDATED                  
+ 2  | NORMAL   | 8096   | 44     | 842  | 843  | (0,3)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,UPDATED,HOT_UPDATED,HEAP_ONLY
+ 3  | NORMAL   | 8048   | 44     | 843  | 844  | (0,4)  | HASVARWIDTH,XMIN_COMMITTED,UPDATED,HOT_UPDATED,HEAP_ONLY               
+ 4  | NORMAL   | 8000   | 44     | 844  | 0    | (0,4)  | HASVARWIDTH,XMAX_INVALID,UPDATED,HEAP_ONLY                             
+(4 linhas)
+[A]=> VACUUM d4_hot
+VACUUM
+[raio-X] heap_page_items(get_raw_page('d4_hot', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                    
+----+----------+--------+--------+------+------+--------+-----------------------------------------------------------
+ 1  | REDIRECT | 4      | 0      |      |      |        |                                                          
+ 2  | UNUSED   | 0      | 0      |      |      |        |                                                          
+ 3  | UNUSED   | 0      | 0      |      |      |        |                                                          
+ 4  | NORMAL   | 8144   | 44     | 844  | 0    | (0,4)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID,UPDATED,HEAP_ONLY
+(4 linhas)
+  # lp 1 virou REDIRECT para o lp da versão viva: o índice continua apontando para (0,1) e
+  # chega à versão certa sem ter sido alterado. As versões intermediárias viraram UNUSED
+  # (espaço devolvido à página). É o 'lp 1 → lp 2' da última linha da tabela da seção 2.2.
+
+--- 8. Freeze: a idade do relfrozenxid e o bit de 'congelada' ----------------
+[A]=> SELECT c.relname, c.relfrozenxid, age(c.relfrozenxid) AS idade,
+             current_setting('vacuum_freeze_min_age')     AS freeze_min_age,
+             current_setting('autovacuum_freeze_max_age') AS freeze_max_age
+        FROM pg_class c WHERE c.relname = 'd4_hot'
+ relname | relfrozenxid | idade | freeze_min_age | freeze_max_age
+---------+--------------+-------+----------------+----------------
+ d4_hot  | 844          | 3001  | 50000000       | 200000000     
+(1 linha)
+[raio-X] heap_page_items(get_raw_page('d4_hot', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                    
+----+----------+--------+--------+------+------+--------+-----------------------------------------------------------
+ 1  | REDIRECT | 4      | 0      |      |      |        |                                                          
+ 2  | UNUSED   | 0      | 0      |      |      |        |                                                          
+ 3  | UNUSED   | 0      | 0      |      |      |        |                                                          
+ 4  | NORMAL   | 8144   | 44     | 844  | 0    | (0,4)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID,UPDATED,HEAP_ONLY
+(4 linhas)
+[A]=> VACUUM (FREEZE, VERBOSE) d4_hot
+  [A] INFO:  aggressively vacuuming "lab.public.d4_hot"
+  [A] INFO:  finished vacuuming "lab.public.d4_hot": index scans: 0
+  [A] pages: 0 removed, 1 remain, 1 scanned (100.00% of total), 0 eagerly scanned
+  [A] tuples: 0 removed, 1 remain, 0 are dead but not yet removable
+  [A] removable cutoff: 3845, which was 0 XIDs old when operation ended
+  [A] new relfrozenxid: 3845, which is 3001 XIDs ahead of previous value
+  [A] frozen: 1 pages from table (100.00% of total) had 1 tuples frozen
+  [A] visibility map: 0 pages set all-visible, 1 pages set all-frozen (1 were all-visible)
+  [A] index scan not needed: 0 pages from table (0.00% of total) had 0 dead item identifiers removed
+  [A] I/O timings: read: 0.000 ms, write: 0.000 ms
+  [A] avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+  [A] buffer usage: 20 hits, 0 reads, 0 dirtied
+  [A] WAL usage: 3 records, 0 full page images, 436 bytes, 0 buffers full
+  [A] system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+  [A] INFO:  aggressively vacuuming "lab.pg_toast.pg_toast_25029"
+  [A] INFO:  finished vacuuming "lab.pg_toast.pg_toast_25029": index scans: 0
+  [A] pages: 0 removed, 0 remain, 0 scanned (100.00% of total), 0 eagerly scanned
+  [A] tuples: 0 removed, 0 remain, 0 are dead but not yet removable
+  [A] removable cutoff: 3845, which was 0 XIDs old when operation ended
+  [A] new relfrozenxid: 3845, which is 3000 XIDs ahead of previous value
+  [A] frozen: 0 pages from table (100.00% of total) had 0 tuples frozen
+  [A] visibility map: 0 pages set all-visible, 0 pages set all-frozen (0 were all-visible)
+  [A] index scan not needed: 0 pages from table (100.00% of total) had 0 dead item identifiers removed
+  [A] I/O timings: read: 0.000 ms, write: 0.000 ms
+  [A] avg read rate: 0.000 MB/s, avg write rate: 0.000 MB/s
+  [A] buffer usage: 12 hits, 0 reads, 0 dirtied
+  [A] WAL usage: 1 records, 0 full page images, 258 bytes, 0 buffers full
+  [A] system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s
+VACUUM
+[A]=> SELECT c.relname, c.relfrozenxid, age(c.relfrozenxid) AS idade FROM pg_class c WHERE c.relname = 'd4_hot'
+ relname | relfrozenxid | idade
+---------+--------------+-------
+ d4_hot  | 3845         | 0    
+(1 linha)
+[raio-X] heap_page_items(get_raw_page('d4_hot', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                 
+----+----------+--------+--------+------+------+--------+--------------------------------------------------------
+ 1  | REDIRECT | 4      | 0      |      |      |        |                                                       
+ 2  | UNUSED   | 0      | 0      |      |      |        |                                                       
+ 3  | UNUSED   | 0      | 0      |      |      |        |                                                       
+ 4  | NORMAL   | 8144   | 44     | 844  | 0    | (0,4)  | HASVARWIDTH,XMAX_INVALID,UPDATED,XMIN_FROZEN,HEAP_ONLY
+(4 linhas)
+  # Depois do VACUUM FREEZE a tupla viva tem XMIN_FROZEN (XMIN_COMMITTED|XMIN_INVALID ao
+  # mesmo tempo, desde a 9.4): é 'mais velha que qualquer XID' e não pode sumir no wraparound.
+  # relfrozenxid avançou e a idade da tabela caiu para ~0.
+[A]=> -- monitorar_wraparound.sql (seção 2.3 da aula)
+      SELECT datname, age(datfrozenxid) AS idade,
+             round(100 * age(datfrozenxid) / 2147483648.0, 4) AS pct_do_limite
+        FROM pg_database ORDER BY idade DESC
+ datname   | idade | pct_do_limite
+-----------+-------+---------------
+ postgres  | 3100  | 0.0001       
+ lab       | 3100  | 0.0001       
+ template1 | 3100  | 0.0001       
+ template0 | 3100  | 0.0001       
+(4 linhas)
+
+--- Resumo D4 ----------------------------------------------------------------
+  # Quem limpa: page pruning (oportunista) + VACUUM/autovacuum. O VACUUM só remove o que
+  # nenhum snapshot ainda pode ver; ele devolve espaço à PÁGINA (reuso), não ao disco.
+  # Encolher o arquivo exige reescrever (VACUUM FULL / pg_repack / REPACK no 19).
+  # Freeze é a outra metade do trabalho do VACUUM: sem ele, o wraparound apaga linhas vivas.

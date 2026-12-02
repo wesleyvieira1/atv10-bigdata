@@ -1,0 +1,92 @@
+{
+  "long_txn_backend_xmin": 836,
+  "vacuum_with_long_txn_cutoff": 836,
+  "vacuum_with_long_txn_not_removable": 50000,
+  "vacuum_after_commit_removed": 50000,
+  "vacuum_after_commit_not_removable": 0,
+  "vacuum_full_new_relfilenode": true,
+  "hot_chain_before": [
+    "NORMAL",
+    "NORMAL",
+    "NORMAL",
+    "NORMAL"
+  ],
+  "hot_chain_after": [
+    "REDIRECT",
+    "UNUSED",
+    "UNUSED",
+    "NORMAL"
+  ],
+  "redirect_target": 4,
+  "age_before_freeze": 3001,
+  "age_after_freeze": 0,
+  "live_tuple_frozen": true,
+  "history": [
+    {
+      "momento": "0. carga inicial + VACUUM",
+      "table_len": "10117120",
+      "live": "100000",
+      "dead": "0",
+      "dead_pct": "0.0",
+      "free_pct": "0.9",
+      "n_dead_tup": "0",
+      "pk_leaf_pages": "274",
+      "pk_density": "89.8"
+    },
+    {
+      "momento": "1. após 2×UPDATE (sem vacuum)",
+      "table_len": "30343168",
+      "live": "100000",
+      "dead": "100000",
+      "dead_pct": "30.7",
+      "free_pct": "32.5",
+      "n_dead_tup": "200000",
+      "pk_leaf_pages": "567",
+      "pk_density": "90.2"
+    },
+    {
+      "momento": "2. VACUUM c/ txn longa aberta",
+      "table_len": "35397632",
+      "live": "100000",
+      "dead": "50000",
+      "dead_pct": "13.1",
+      "free_pct": "57.3",
+      "n_dead_tup": "100000",
+      "pk_leaf_pages": "577",
+      "pk_density": "61.9"
+    },
+    {
+      "momento": "3. VACUUM após fechar a txn",
+      "table_len": "35397632",
+      "live": "100000",
+      "dead": "0",
+      "dead_pct": "0.0",
+      "free_pct": "71.4",
+      "n_dead_tup": "0",
+      "pk_leaf_pages": "577",
+      "pk_density": "42.8"
+    },
+    {
+      "momento": "4. novo UPDATE reusa o espaço",
+      "table_len": "35397632",
+      "live": "100000",
+      "dead": "100000",
+      "dead_pct": "26.3",
+      "free_pct": "43.2",
+      "n_dead_tup": "100000",
+      "pk_leaf_pages": "577",
+      "pk_density": "81.1"
+    },
+    {
+      "momento": "5. VACUUM FULL",
+      "table_len": "10117120",
+      "live": "100000",
+      "dead": "0",
+      "dead_pct": "0.0",
+      "free_pct": "0.9",
+      "n_dead_tup": "100000",
+      "pk_leaf_pages": "274",
+      "pk_density": "89.8"
+    }
+  ]
+}

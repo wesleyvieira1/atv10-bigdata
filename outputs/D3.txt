@@ -1,0 +1,319 @@
+
+==============================================================================
+D3 — Concorrência e versões: o que B vê e onde mora a versão antiga
+==============================================================================
+Tabela inmet3 recriada com uma linha: (A320, 2026-11-20 10:00, 27.9). Índice em (estacao, ts).
+[raio-X] heap_page_items(get_raw_page('inmet3', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                   
+----+----------+--------+--------+------+------+--------+--------------------------
+ 1  | NORMAL   | 8144   | 46     | 4392 | 0    | (0,1)  | HASVARWIDTH,XMAX_INVALID
+(1 linha)
+
+--- Parte 1 — o roteiro t1..t7 da seção 2.2 ----------------------------------
+t1
+[A]=> BEGIN
+BEGIN
+[A]=> SELECT pg_current_xact_id() AS xid_de_A
+ xid_de_a
+----------
+ 4393    
+(1 linha)
+t2
+[B]=> BEGIN ISOLATION LEVEL REPEATABLE READ
+BEGIN
+[B]=> SELECT pg_current_snapshot() AS snapshot_de_B
+ snapshot_de_b
+---------------
+ 4393:4393:   
+(1 linha)
+  # Formato xmin:xmax:xip = 4393:4393:. O XID de A (4393) é ≥ xmax do snapshot, logo é "futuro"
+  # para B (quando a txn mais nova em andamento é ≥ xmax, ela nem precisa constar em xip).
+  # Na aula o exemplo é 205:206:205 — mesma regra: invisível porque não estava comitada em t2.
+t3
+[A]=> UPDATE inmet3 SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+t4
+[B]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,1) | 4392 | 4393 | 27.9
+(1 linha)
+  # B leu a versão antiga SEM esperar: o xmax está preenchido, mas pertence a uma txn em andamento.
+[raio-X no meio da transação: as DUAS versões convivem na mesma página]
+[raio-X] heap_page_items(get_raw_page('inmet3', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                     
+----+----------+--------+--------+------+------+--------+--------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4392 | 4393 | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,HOT_UPDATED    
+ 2  | NORMAL   | 8096   | 46     | 4393 | 0    | (0,2)  | HASVARWIDTH,XMAX_INVALID,UPDATED,HEAP_ONLY
+(2 linhas)
+t5
+[A]=> COMMIT
+COMMIT
+t6
+[B]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,1) | 4392 | 4393 | 27.9
+(1 linha)
+  # B ainda vê 27.9: em REPEATABLE READ o snapshot é o do primeiro comando (t2).
+[C]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,2) | 4393 | 0    | 28.4
+(1 linha)
+  # Uma sessão nova (READ COMMITTED, snapshot novo) já vê 28.4.
+t7
+[B]=> COMMIT
+COMMIT
+[B]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,2) | 4393 | 0    | 28.4
+(1 linha)
+
+--- Parte 1b — onde está a versão antiga? (Figura 2 com dados reais) ---------
+[raio-X] heap_page_items(get_raw_page('inmet3', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                    
+----+----------+--------+--------+------+------+--------+-----------------------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4392 | 4393 | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,HOT_UPDATED    
+ 2  | NORMAL   | 8096   | 46     | 4393 | 0    | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID,UPDATED,HEAP_ONLY
+(2 linhas)
+  # lp 1 = versão ANTIGA: xmax = XID de A, flag HOT_UPDATED, t_ctid aponta para (0,2).
+  # lp 2 = versão NOVA: HEAP_ONLY (nenhum índice aponta direto para ela).
+  # A linha INTEIRA foi copiada para mudar 4 bytes de temp.
+[obs]=> SELECT itemoffset, ctid FROM bt_page_items('inmet3_estacao_ts', 1)
+ itemoffset | ctid 
+------------+-------
+ 1          | (0,1)
+(1 linha)
+  # O índice continua com UMA entrada, apontando para (0,1): foi um HOT update
+  # (coluna indexada não mudou e havia espaço na página). A leitura pelo índice segue a cadeia t_ctid.
+[obs]=> SET enable_seqscan = off
+SET
+[obs]=> EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ QUERY PLAN                                                  
+--------------------------------------------------------------
+ Index Scan using inmet3_estacao_ts on inmet3 (actual rows=1…
+   Index Cond: ((estacao = 'A320'::text) AND (ts = '2026-11-…
+   Index Searches: 1                                         
+   Buffers: shared hit=2                                     
+ Planning:                                                   
+   Buffers: shared hit=18                                    
+(6 linhas)
+[obs]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,2) | 4393 | 0    | 28.4
+(1 linha)
+[obs]=> RESET enable_seqscan
+RESET
+
+--- Parte 2 — ROLLBACK: nada é desfeito fisicamente --------------------------
+[A]=> BEGIN
+BEGIN
+[A]=> SELECT pg_current_xact_id() AS xid
+ xid 
+------
+ 4394
+(1 linha)
+[A]=> UPDATE inmet3 SET temp = 99.9 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[A]=> ROLLBACK
+ROLLBACK
+[raio-X] heap_page_items(get_raw_page('inmet3', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                   
+----+----------+--------+--------+------+------+--------+----------------------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4392 | 4393 | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,HOT_UPDATED   
+ 2  | NORMAL   | 8096   | 46     | 4393 | 4394 | (0,3)  | HASVARWIDTH,XMIN_COMMITTED,UPDATED,HOT_UPDATED,HEAP_ONLY
+ 3  | NORMAL   | 8048   | 46     | 4394 | 0    | (0,3)  | HASVARWIDTH,XMAX_INVALID,UPDATED,HEAP_ONLY              
+(3 linhas)
+[obs]=> SELECT pg_xact_status('4394'::xid8) AS status
+ status 
+---------
+ aborted
+(1 linha)
+[obs]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,2) | 4393 | 4394 | 28.4
+(1 linha)
+  # A tupla com 99.9 (xmin = 4394) está na página, mas o pg_xact diz 'aborted': é invisível.
+  # O rollback foi instantâneo (um bit no pg_xact); o resíduo fica para o VACUUM (D4).
+
+--- Parte 3 — update NÃO-HOT: mudar a coluna indexada (ts) cria entrada nova no índice 
+[obs]=> UPDATE inmet3 SET ts = ts + interval '1 second' WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[obs]=> SELECT itemoffset, ctid, data FROM bt_page_items('inmet3_estacao_ts', 1)
+ itemoffset | ctid  | data                                           
+------------+-------+-------------------------------------------------
+ 1          | (0,1) | 0b 41 33 32 30 00 00 00 00 e8 6a 13 b1 03 03 00
+ 2          | (0,4) | 0b 41 33 32 30 00 00 00 40 2a 7a 13 b1 03 03 00
+(2 linhas)
+[obs]=> SELECT n_tup_upd, n_tup_hot_upd, n_dead_tup FROM pg_stat_user_tables WHERE relname = 'inmet3'
+ n_tup_upd | n_tup_hot_upd | n_dead_tup
+-----------+---------------+------------
+ 1         | 0             | 1         
+(1 linha)
+[obs]=> UPDATE inmet3 SET ts = ts - interval '1 second' WHERE estacao = 'A320'
+UPDATE 1
+
+--- Parte 4 — dois escritores na mesma linha, B em READ COMMITTED ------------
+[A]=> BEGIN
+BEGIN
+[A]=> UPDATE inmet3 SET temp = temp + 0.5 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[B]=> BEGIN ISOLATION LEVEL READ COMMITTED
+BEGIN
+[B]=> SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ temp
+------
+ 27.9
+(1 linha)
+[B]=> UPDATE inmet3 SET temp = temp + 0.5 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+[obs] enquanto isso, B está parado esperando:
+[obs]=> SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS bloqueado_por,
+               left(query, 45) AS query
+          FROM pg_stat_activity WHERE pid = 284
+ pid | state  | wait_event_type | wait_event    | bloqueado_por | query                                        
+-----+--------+-----------------+---------------+---------------+-----------------------------------------------
+ 284 | active | Lock            | transactionid | {283}         | UPDATE inmet3 SET temp = temp + 0.5 WHERE est
+(1 linha)
+[obs]=> SELECT locktype, transactionid, mode, granted FROM pg_locks
+         WHERE pid = 284 AND NOT granted
+ locktype      | transactionid | mode      | granted
+---------------+---------------+-----------+---------
+ transactionid | 4401          | ShareLock | False  
+(1 linha)
+[A]=> COMMIT
+COMMIT
+UPDATE 1
+[B]=> COMMIT
+COMMIT
+[obs]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,3) | 4402 | 4402 | 28.9
+(1 linha)
+[raio-X] heap_page_items(get_raw_page('inmet3', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                                  
+----+----------+--------+--------+------+------+--------+-------------------------------------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4400 | 4401 | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,HOT_UPDATED                  
+ 2  | NORMAL   | 8096   | 46     | 4401 | 4402 | (0,3)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,UPDATED,HOT_UPDATED,HEAP_ONLY
+ 3  | NORMAL   | 8048   | 46     | 4402 | 4402 | (0,3)  | HASVARWIDTH,XMIN_COMMITTED,UPDATED,XMAX_LOCK_ONLY,HEAP_ONLY            
+(3 linhas)
+  # READ COMMITTED: B esperou o lock da linha (wait_event = transactionid de A). Quando A comitou,
+  # B releu a versão MAIS NOVA (EvalPlanQual) e aplicou +0.5 sobre ela: 27.9 → 28.4 → 28.9.
+  # Nenhum update se perdeu porque o cálculo (temp + 0.5) foi feito dentro do UPDATE.
+  # No raio-X, a versão final tem xmax = o próprio XID de B com XMAX_LOCK_ONLY: é o lock de linha
+  # que B tomou ao reavaliar, herdado pela versão nova — não é uma exclusão.
+
+--- Parte 4 — dois escritores na mesma linha, B em REPEATABLE READ -----------
+[A]=> BEGIN
+BEGIN
+[A]=> UPDATE inmet3 SET temp = temp + 0.5 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[B]=> BEGIN ISOLATION LEVEL REPEATABLE READ
+BEGIN
+[B]=> SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ temp
+------
+ 27.9
+(1 linha)
+[B]=> UPDATE inmet3 SET temp = temp + 0.5 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+[obs] enquanto isso, B está parado esperando:
+[obs]=> SELECT pid, state, wait_event_type, wait_event, pg_blocking_pids(pid) AS bloqueado_por,
+               left(query, 45) AS query
+          FROM pg_stat_activity WHERE pid = 284
+ pid | state  | wait_event_type | wait_event    | bloqueado_por | query                                        
+-----+--------+-----------------+---------------+---------------+-----------------------------------------------
+ 284 | active | Lock            | transactionid | {283}         | UPDATE inmet3 SET temp = temp + 0.5 WHERE est
+(1 linha)
+[obs]=> SELECT locktype, transactionid, mode, granted FROM pg_locks
+         WHERE pid = 284 AND NOT granted
+ locktype      | transactionid | mode      | granted
+---------------+---------------+-----------+---------
+ transactionid | 4407          | ShareLock | False  
+(1 linha)
+[A]=> COMMIT
+COMMIT
+  [B] ERROR:  could not serialize access due to concurrent update  (SQLSTATE 40001)
+[B]=> ROLLBACK
+ROLLBACK
+[obs]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,2) | 4407 | 0    | 28.4
+(1 linha)
+[raio-X] heap_page_items(get_raw_page('inmet3', 0))
+ lp | lp_flags | lp_off | lp_len | xmin | xmax | t_ctid | flags                                                    
+----+----------+--------+--------+------+------+--------+-----------------------------------------------------------
+ 1  | NORMAL   | 8144   | 46     | 4406 | 4407 | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_COMMITTED,HOT_UPDATED    
+ 2  | NORMAL   | 8096   | 46     | 4407 | 0    | (0,2)  | HASVARWIDTH,XMIN_COMMITTED,XMAX_INVALID,UPDATED,HEAP_ONLY
+(2 linhas)
+  # REPEATABLE READ: B também esperou, mas ao ver que a linha mudou depois do seu snapshot
+  # recebeu 40001 (serialization_failure). A aplicação deve repetir a transação. Final = 28.4.
+
+--- Parte 5 — lost update de aplicação (ler, calcular no cliente, gravar) em READ COMMITTED 
+[A]=> BEGIN
+BEGIN
+[A]=> SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ temp
+------
+ 27.9
+(1 linha)
+[B]=> BEGIN
+BEGIN
+[B]=> SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ temp
+------
+ 27.9
+(1 linha)
+[A]=> UPDATE inmet3 SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[A]=> COMMIT
+COMMIT
+[B]=> UPDATE inmet3 SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[B]=> COMMIT
+COMMIT
+[obs]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,3) | 4414 | 0    | 28.4
+(1 linha)
+  # Duas correções de +0.5, resultado 28.4: a de A foi sobrescrita. MVCC não impede isso sozinho.
+Correção: SELECT ... FOR UPDATE serializa os dois leitores-escritores
+[A]=> BEGIN
+BEGIN
+[A]=> SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00' FOR UPDATE
+ temp
+------
+ 27.9
+(1 linha)
+[B]=> BEGIN
+BEGIN
+[B]=> SELECT temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00' FOR UPDATE
+[obs] B bloqueado no FOR UPDATE até A terminar
+[A]=> UPDATE inmet3 SET temp = 28.4 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[A]=> COMMIT
+COMMIT
+ temp
+------
+ 28.4
+(1 linha)
+[B]=> UPDATE inmet3 SET temp = 28.9 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+UPDATE 1
+[B]=> COMMIT
+COMMIT
+[obs]=> SELECT ctid, xmin, xmax, temp FROM inmet3 WHERE estacao = 'A320' AND ts = '2026-11-20 10:00+00'
+ ctid  | xmin | xmax | temp
+-------+------+------+------
+ (0,3) | 4420 | 4420 | 28.9
+(1 linha)
+
+--- Resumo D3 ----------------------------------------------------------------
+  # Leitor × escritor: nunca se bloqueiam (B leu 27.9 enquanto A segurava a linha).
+  # Versão antiga: no PRÓPRIO heap, mesma página quando há espaço (HOT), ligada por t_ctid.
+  # Escritor × escritor: lock de linha (via XID). RC reavalia e segue; RR aborta com 40001.
+  # ROLLBACK não desfaz páginas: deixa tuplas mortas para o VACUUM (D4).

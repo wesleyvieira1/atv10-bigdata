@@ -1,0 +1,72 @@
+# Laboratório "Seu data engine por dentro" — PostgreSQL 18
+#
+#   pg  : o motor sob análise (PostgreSQL 18 + pgvector; contrib traz
+#         pageinspect, pgstattuple, pg_walinspect e pg_waldump).
+#   lab : cliente Python (psycopg 3) que roda as demonstrações D1–D6.
+#         Ele é quem abre várias sessões concorrentes (A, B, observador).
+#
+# Tudo é recriado do zero por ./run.sh (que faz `down -v` antes).
+
+name: pg-engine-lab
+
+services:
+  pg:
+    image: pgvector/pgvector:pg18
+    container_name: pg-engine-lab-pg
+    environment:
+      POSTGRES_USER: lab
+      POSTGRES_PASSWORD: lab
+      POSTGRES_DB: lab
+      # data checksums ligados: o initdb do 18 já liga por padrão; deixamos explícito
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    command:
+      - postgres
+      # memória pequena e previsível para as medições
+      - -c
+      - shared_buffers=128MB
+      # checkpoints só quando NÓS pedirmos: deixa as medições de WAL/FPI determinísticas
+      - -c
+      - checkpoint_timeout=1h
+      - -c
+      - max_wal_size=4GB
+      - -c
+      - full_page_writes=on
+      - -c
+      - track_io_timing=on
+      - -c
+      - log_checkpoints=on
+      - -c
+      - log_autovacuum_min_duration=0
+      # o autovacuum fica ligado no cluster, mas as tabelas de demo o desligam
+      # individualmente (autovacuum_enabled = off) para que o "antes/depois" seja nosso
+      - -c
+      - autovacuum_naptime=10s
+    ports:
+      - "55432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./sql/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lab -d lab"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    shm_size: 256mb
+
+  lab:
+    build: ./lab
+    environment:
+      PGDSN: "host=pg port=5432 dbname=lab user=lab password=lab"
+      PYTHONUNBUFFERED: "1"
+      PYTHONIOENCODING: "utf-8"
+    volumes:
+      - ./demos:/work/demos:ro
+      - ./outputs:/work/outputs
+    working_dir: /work
+    depends_on:
+      pg:
+        condition: service_healthy
+    profiles: ["tools"]
+
+volumes:
+  pgdata:

@@ -1,0 +1,92 @@
+{
+  "U": {
+    "hot_after_checkpoint": {
+      "rows": 2000.0,
+      "hot": 2000,
+      "wal_records": 2000,
+      "fpi": 352,
+      "wal_bytes": 2196072,
+      "dirtied": 352,
+      "u_wal": 275,
+      "u_total": 635,
+      "wchar": 2220032
+    },
+    "hot_steady": {
+      "rows": 2000.0,
+      "hot": 2000,
+      "wal_records": 2350,
+      "fpi": 0,
+      "wal_bytes": 172481,
+      "dirtied": 0,
+      "u_wal": 22,
+      "u_total": 22,
+      "wchar": 188416
+    },
+    "nonhot_full_page": {
+      "rows": 2000.0,
+      "hot": 0,
+      "wal_records": 8060,
+      "fpi": 330,
+      "wal_bytes": 3286067,
+      "dirtied": 363,
+      "u_wal": 411,
+      "u_total": 782,
+      "wchar": 3579904
+    },
+    "nonhot_indexed_col": {
+      "rows": 2000.0,
+      "hot": 0,
+      "wal_records": 6368,
+      "fpi": 79,
+      "wal_bytes": 1047679,
+      "dirtied": 96,
+      "u_wal": 65,
+      "u_total": 115,
+      "wchar": 1220608
+    }
+  },
+  "M": {
+    "logical": 18000000,
+    "heap": 52183040,
+    "heap_reordered": 52183040,
+    "btree_est_ts": 31563776,
+    "btree_ts": 6873088,
+    "brin_ts": 24576
+  },
+  "R": {
+    "point_btree": {
+      "plan": "Index Scan (serie_btree_est_ts)",
+      "rows": 1.0,
+      "pages": 4,
+      "ms": 0.05
+    },
+    "day_btree_ts": {
+      "plan": "Index Scan (serie_btree_ts)",
+      "rows": 2400.0,
+      "pages": 20,
+      "ms": 0.26
+    },
+    "day_brin": {
+      "plan": "Bitmap Heap Scan ← Bitmap Index Scan (serie_brin_ts)",
+      "rows": 2400.0,
+      "pages": 133,
+      "ms": 1.32
+    },
+    "day_seqscan": {
+      "plan": "Seq Scan",
+      "rows": 2400.0,
+      "pages": 6370,
+      "ms": 32.12
+    },
+    "station_year_btree": {
+      "plan": "Index Scan (serie_btree_est_ts)",
+      "rows": 8760.0,
+      "pages": 5616,
+      "ms": 4.72
+    }
+  },
+  "correlation": {
+    "estacao": 0.013,
+    "ts": 1.0
+  }
+}

@@ -1,0 +1,78 @@
+{
+  "xid_A": 4393,
+  "snapshot_B": "4393:4393:",
+  "t4_B": [
+    "(0,1)",
+    4392,
+    4393,
+    27.9
+  ],
+  "t6_B_repeatable_read": [
+    "(0,1)",
+    27.9
+  ],
+  "t6_C_new_session": [
+    "(0,2)",
+    28.4
+  ],
+  "t7_B_after_commit": [
+    "(0,2)",
+    28.4
+  ],
+  "mid_txn_versions": [
+    {
+      "lp": 1,
+      "xmin": 4392,
+      "xmax": 4393,
+      "ctid": "(0,2)",
+      "hot_updated": true,
+      "heap_only": false
+    },
+    {
+      "lp": 2,
+      "xmin": 4393,
+      "xmax": 0,
+      "ctid": "(0,2)",
+      "hot_updated": false,
+      "heap_only": true
+    }
+  ],
+  "hot_index_ctids": [
+    "(0,1)"
+  ],
+  "hot_plan_first_line": "Index Scan using inmet3_estacao_ts on inmet3 (actual rows=1.00 loops=1)",
+  "hot_read_via_index": [
+    "(0,2)",
+    28.4
+  ],
+  "rollback_status": "aborted",
+  "rollback_visible_temp": 28.4,
+  "rollback_tuple_physically_present": true,
+  "nonhot_index_entries": 2,
+  "nonhot_n_tup_upd": 1,
+  "nonhot_n_tup_hot_upd": 0,
+  "writers_read_committed": {
+    "b_observed_blocked": true,
+    "wait_event": "transactionid",
+    "blocked_by_count": 1,
+    "ungranted_lock": "transactionid",
+    "b_error_sqlstate": null,
+    "final_temp": 28.9,
+    "final_xmax_lock_only": true,
+    "final_xmin_equals_xmax": true
+  },
+  "writers_repeatable_read": {
+    "b_observed_blocked": true,
+    "wait_event": "transactionid",
+    "blocked_by_count": 1,
+    "ungranted_lock": "transactionid",
+    "b_error_sqlstate": "40001",
+    "final_temp": 28.4,
+    "final_xmax_lock_only": false,
+    "final_xmin_equals_xmax": false
+  },
+  "lost_update_final_temp": 28.4,
+  "for_update_b_observed_blocked": true,
+  "for_update_b_read_temp": 28.4,
+  "for_update_final_temp": 28.9
+}

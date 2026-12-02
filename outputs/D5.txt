@@ -1,0 +1,131 @@
+
+==============================================================================
+D5 — Medindo R, U e M no PostgreSQL
+==============================================================================
+
+--- U — amplificação de escrita de um UPDATE de 4 bytes (temp real) ou 8 bytes (ts) 
+  [A] NOTICE:  table "u_ff70" does not exist, skipping
+  [A] NOTICE:  table "u_ff100" does not exist, skipping
+Duas tabelas iguais (20 mil linhas, pk + índice (estacao, ts)): fillfactor 70 e 100.
+[A]=> SELECT relname, reloptions, pg_relation_size(oid) / 8192 AS paginas
+        FROM pg_class WHERE relname IN ('u_ff70', 'u_ff100') ORDER BY 1
+ relname | reloptions                              | paginas
+---------+-----------------------------------------+---------
+ u_ff100 | {fillfactor=100,autovacuum_enabled=off} | 247    
+ u_ff70  | {fillfactor=70,autovacuum_enabled=off}  | 351    
+(2 linhas)
+[A]=> EXPLAIN (ANALYZE, BUFFERS, WAL) UPDATE u_ff70 SET temp = temp + 0.1 WHERE id % 10 = 0   -- HOT: temp, ff=70, logo após CHECKPOINT
+[A]=> EXPLAIN (ANALYZE, BUFFERS, WAL) UPDATE u_ff70 SET temp = temp + 0.1 WHERE id % 10 = 0   -- HOT: temp, ff=70, regime (sem checkpoint)
+[A]=> EXPLAIN (ANALYZE, BUFFERS, WAL) UPDATE u_ff100 SET temp = temp + 0.1 WHERE id % 10 = 0   -- não-HOT: temp, ff=100 (página cheia)
+[A]=> EXPLAIN (ANALYZE, BUFFERS, WAL) UPDATE u_ff70 SET ts = ts + interval '1 s' WHERE id % 10 = 0   -- não-HOT: ts indexado, ff=70
+ cenário                                   | linhas | HOT  | WAL rec | FPI | WAL bytes | WAL B/linha | págs sujas | U (só WAL) | U (WAL+págs) | wchar /proc
+-------------------------------------------+--------+------+---------+-----+-----------+-------------+------------+------------+--------------+-------------
+ HOT: temp, ff=70, logo após CHECKPOINT    | 2000   | 2000 | 2000    | 352 | 2196072   | 1098        | 352        | 275        | 635          | 2220032    
+ HOT: temp, ff=70, regime (sem checkpoint) | 2000   | 2000 | 2350    | 0   | 172481    | 86          | 0          | 22         | 22           | 188416     
+ não-HOT: temp, ff=100 (página cheia)      | 2000   | 0    | 8060    | 330 | 3286067   | 1643        | 363        | 411        | 782          | 3579904    
+ não-HOT: ts indexado, ff=70               | 2000   | 0    | 6368    | 79  | 1047679   | 524         | 96         | 65         | 115          | 1220608    
+(4 linhas)
+  # U (só WAL) = bytes de WAL ÷ bytes lógicos alterados (4 B de temp ou 8 B de ts por linha).
+  # U (WAL+págs) soma as páginas sujas que o checkpointer ainda vai gravar (8 KB cada) —
+  # é o custo físico total de cada correção de temperatura. No 2º cenário as páginas já estavam sujas
+  # desde o checkpoint anterior (0 novas): o custo de gravá-las foi pago no 1º e é amortizado
+  # entre todas as mudanças até o próximo checkpoint — por isso checkpoints raros reduzem U.
+  # wchar = bytes que o PRÓPRIO backend escreveu via write() (/proc/<pid>/io). Não bate 1:1 com o
+  # WAL: parte dele é gravada em segundo plano pelo walwriter, então o wchar varia entre execuções
+  # (de ~metade até ~todo o WAL). A medida estável de U é o 'WAL Bytes' do EXPLAIN.
+
+--- M — amplificação de espaço numa série temporal de 1 milhão de leituras ---
+  [A] NOTICE:  table "serie" does not exist, skipping
+  [A] NOTICE:  table "serie_ordenada" does not exist, skipping
+[A]=> CREATE TABLE serie (estacao text, ts timestamptz, temp real, umid smallint)
+        WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> INSERT INTO serie
+      SELECT 'A' || (300 + g % 100),                               -- 100 estações
+             '2025-01-01'::timestamptz + (g / 100) * interval '1 h',   -- 10 000 horas
+             20 + 8 * sin((g / 100) / 24.0 * 2 * pi()) + (g % 100) / 50.0,
+             60 + ((g / 100) % 30)
+        FROM generate_series(0, 999999) g      -- uma hora de cada vez, todas as estações
+INSERT 0 1000000
+  # 100 estações × 10 000 horas, inseridas em ordem de tempo (como numa ingestão real).
+[A]=> CREATE TABLE serie_ordenada (ts timestamptz, temp real, umid smallint, estacao text)
+        WITH (autovacuum_enabled = off)
+CREATE TABLE
+[A]=> INSERT INTO serie_ordenada SELECT ts, temp, umid, estacao FROM serie
+INSERT 0 1000000
+[A]=> CREATE INDEX serie_btree_est_ts ON serie (estacao, ts)
+CREATE INDEX
+[A]=> CREATE INDEX serie_btree_ts ON serie (ts)
+CREATE INDEX
+[A]=> CREATE INDEX serie_brin_ts ON serie USING brin (ts)
+CREATE INDEX
+[A]=> VACUUM (ANALYZE) serie, serie_ordenada
+VACUUM
+[A]=> SELECT 'dados lógicos (estacao+ts+temp+umid)' AS objeto, 18000000::bigint AS bytes
+      UNION ALL SELECT 'heap  serie (estacao,ts,temp,umid)', pg_relation_size('serie')
+      UNION ALL SELECT 'heap  serie_ordenada (ts,temp,umid,estacao)', pg_relation_size('serie_ordenada')
+      UNION ALL SELECT 'btree (estacao, ts)', pg_relation_size('serie_btree_est_ts')
+      UNION ALL SELECT 'btree (ts)', pg_relation_size('serie_btree_ts')
+      UNION ALL SELECT 'brin  (ts)', pg_relation_size('serie_brin_ts')
+ objeto                                      | bytes    | tamanho  | ÷ lógico
+---------------------------------------------+----------+----------+----------
+ dados lógicos (estacao+ts+temp+umid)        | 18000000 | 17.17 MB | 1.000×  
+ heap  serie (estacao,ts,temp,umid)          | 52183040 | 49.77 MB | 2.899×  
+ heap  serie_ordenada (ts,temp,umid,estacao) | 52183040 | 49.77 MB | 2.899×  
+ btree (estacao, ts)                         | 31563776 | 30.10 MB | 1.754×  
+ btree (ts)                                  | 6873088  | 6.55 MB  | 0.382×  
+ brin  (ts)                                  | 24576    | 24.00 kB | 0.001×  
+(6 linhas)
+[A]=> SELECT avg(lp_len) AS bytes_medios_por_tupla
+        FROM heap_page_items(get_raw_page('serie', 0)) UNION ALL
+      SELECT avg(lp_len) FROM heap_page_items(get_raw_page('serie_ordenada', 0))
+ bytes_medios_por_tupla
+------------------------
+ 46.0000000000000000   
+ 43.0000000000000000   
+(2 linhas)
+  # M (só heap) = 2.90×: 24 B de cabeçalho + 4 B de line pointer + padding por linha
+  # para 18 B úteis. Reordenar colunas (8 B → 4 B → 2 B → texto) tirou 3 B de padding interno
+  # (lp_len 46 → 43), mas o heap ficou com 2.90×: cada tupla é alinhada a 8 B
+  # (MAXALIGN), então 46 e 43 viram 48 B. Ganho só aparece quando cruza um múltiplo de 8.
+  # Com o B-tree (estacao, ts): M = 4.65×. Com BRIN no lugar de um B-tree em ts,
+  # o índice custa 24.00 kB contra 6.55 MB: 280× menor (alavanca de M da Fig. 1).
+
+--- R — amplificação de leitura: páginas tocadas por resultado ---------------
+  # Para isolar cada método de acesso, cada consulta roda numa transação que faz DROP INDEX
+  # dos outros índices e termina em ROLLBACK (DDL transacional: nada é perdido).
+ consulta                              | plano                                                | linhas | páginas | R (B lidos ÷ B úteis) | ms   
+---------------------------------------+------------------------------------------------------+--------+---------+-----------------------+-------
+ pontual (estacao, ts) · B-tree        | Index Scan (serie_btree_est_ts)                      | 1      | 4       | 1,820×                | 0.05 
+ 1 dia, todas as estações · B-tree(ts) | Index Scan (serie_btree_ts)                          | 2400   | 20      | 4×                    | 0.26 
+ 1 dia, todas as estações · BRIN(ts)   | Bitmap Heap Scan ← Bitmap Index Scan (serie_brin_ts) | 2400   | 133     | 25×                   | 1.32 
+ 1 dia, todas as estações · seq scan   | Seq Scan                                             | 2400   | 6370    | 1,208×                | 32.12
+ 1 estação, 1 ano · B-tree(estacao,ts) | Index Scan (serie_btree_est_ts)                      | 8760   | 5616    | 292×                  | 4.72 
+(5 linhas)
+  # R = (páginas × 8192) ÷ (linhas × 18 B úteis). Ponto: raiz → interno → folha do B-tree + 1 página
+  # de heap para 1 linha — o mesmo raciocínio do 'R ≈ 300×' da seção 1.1, maior aqui porque a linha
+  # útil tem só 18 B (lá eram 100 B). Faixa por tempo: os dois índices só funcionam porque o heap
+  # está na ordem do tempo (correlação de ts = 1, abaixo). O B-tree(ts) lê ~as 16 páginas do dia;
+  # o BRIN lê o bloco de 128 páginas (pages_per_range) que contém o dia: R pior (25× vs 4×),
+  # com um índice 280× menor. É a troca R ↔ M da conjectura RUM, medida. Já 1 estação em 1 ano tem 1 linha a cada
+  # 100 no heap: cada linha cai numa página diferente e R sobe. Quem decide R é a correlação física
+  # entre a ordem do heap e o filtro — daí particionar/CLUSTER por estação se essa for a consulta.
+[A]=> SELECT attname, round(correlation::numeric, 3) AS correlacao_fisica
+        FROM pg_stats WHERE tablename = 'serie' AND attname IN ('ts', 'estacao')
+ attname | correlacao_fisica
+---------+-------------------
+ estacao | 0.013            
+ ts      | 1.000            
+(2 linhas)
+
+--- Posição no triângulo RUM (medida, não estimada) --------------------------
+ eixo | medição                                                                   | leitura                                            
+------+---------------------------------------------------------------------------+-----------------------------------------------------
+ R    | pontual: 4 págs p/ 1 linha (1,820×); dia: B-tree 4×, BRIN 25×, seq 1,208× | barato: índices variados + otimizador por custo    
+ U    | HOT ≈ 22× ; não-HOT ≈ 782× (WAL + páginas)                                | caro: linha inteira nova + índices + WAL + FPI     
+ M    | heap 2.90× ; heap+B-tree 4.65× ; + bloat (D4: 3×)                         | caro: cabeçalho de 24 B por versão e versões mortas
+(3 linhas)
+  # Conclusão: o PostgreSQL fica perto do vértice R (configuração típica: heap + B-tree) e paga em
+  # U e M, como na Figura 1. As alavancas medidas aqui deslocam o ponto: fillfactor<100 + HOT
+  # reduzem U (22× vs 782×); BRIN reduz M pagando em R (24 kB vs 6,5 MB; 133 vs 20 páginas);
+  # VACUUM em dia evita que M cresça com o tempo (D4).
